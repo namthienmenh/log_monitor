@@ -14,7 +14,7 @@ Ingest Queue (bounded MPMC channel)
 Matcher worker(s)
   • Auto-detects literal (SIMD Aho-Corasick) vs regex (RegexSet)
   • Lazy selective JSON field extraction (skips unused keys)
-  • Lock-free AtomicU64 updates for silence watchdogs
+  • Per-rule watchdogs for missing log matches
   • Zero-copy Arc<LogEvent> fan-out to multiple destinations
     │
     ├──► FileDestination Thread (+ background atomic .zip Archiver & 90-day cleanup)
@@ -25,23 +25,23 @@ Matcher worker(s)
 ## Quick Start
 
 ```bash
-# Build release binary
+# Build optimized GNU release binary for Ubuntu (x86_64-unknown-linux-gnu via .cargo/config.toml)
 cargo build --release
 
 # Validate config
-./target/release/logmon validate -c examples/config.example.toml
+./target/x86_64-unknown-linux-gnu/release/logmon validate -c examples/config.example.toml
 
 # Wrap a command (works with tmux, pm2, systemd)
-./target/release/logmon run -c app.toml --source my-app -- python3 -u worker.py
+./target/x86_64-unknown-linux-gnu/release/logmon run -c app.toml --source my-app -- python3 -u worker.py
 
 # Wrap a command with a pseudo-terminal (avoids stdout block-buffering)
-./target/release/logmon run -c app.toml --source my-app --pty -- ./my-binary
+./target/x86_64-unknown-linux-gnu/release/logmon run -c app.toml --source my-app --pty -- ./my-binary
 
 # Pipe mode
-./my-app 2>&1 | ./target/release/logmon pipe -c app.toml --source my-app --passthrough
+./my-app 2>&1 | ./target/x86_64-unknown-linux-gnu/release/logmon pipe -c app.toml --source my-app --passthrough
 
 # Daemon mode watching the configured sources
-./target/release/logmon watch -c examples/config.example.toml
+./target/x86_64-unknown-linux-gnu/release/logmon watch -c examples/config.example.toml
 ```
 
 ## Multiple sources, rules, and destinations
@@ -63,6 +63,47 @@ default is `1`, which preserves ingest order for log lines. With multiple
 workers, lines can reach a destination out of order, even from the same source.
 Each destination has its own bounded queue. If one fills up, that destination
 drops and counts its events while dispatch to other destinations continues.
+
+## Missing heartbeat alerts
+
+Add a rule for the log line you expect from your application. This example
+sends alerts to the configured `telegram_ops` destination.
+
+```toml
+[[rules]]
+name = "payment_heartbeat"
+sources = ["payment_systemd"]
+pattern = "HEARTBEAT_OK"
+silence_timeout_secs = 60
+silence_max_missed_lines = 100
+silence_destinations = ["telegram_ops"]
+```
+
+Set either threshold or both. The timer starts with the monitor and resets on
+each match. The line threshold counts consecutive nonmatching lines that reach
+the rule and pass its `sources` and `streams` filters. Both thresholds are tracked
+per rule in matcher processing order. The first threshold reached sends a
+`silence_timeout` alert. The next match resets both thresholds and sends a
+`silence_recovered` alert unless `silence_notify_recovered = false`.
+
+Set `silence_repeat_secs` to repeat an alert while the rule is still missing
+matches. If you omit `silence_destinations`, alerts go to the rule's
+`destinations`. In `run` and `pipe` modes, monitoring ends when the input closes.
+Use a persistent source in `watch` mode to detect silence after an app exits.
+
+To monitor only during certain hours, add `silence_active_hours = "08:00-22:00"`
+to that rule. The window uses the monitor's local time, includes the start
+time, and excludes the end time. Overnight windows such as `"22:00-06:00"`
+are supported. Each window starts a fresh timeout and line count. Omit the
+setting or use equal start and end times for 24-hour monitoring.
+
+## Reload rules in watch mode
+
+`logmon watch` checks its TOML file about once a second. Save changes to
+`[[rules]]` to add, remove, reorder, or edit rules while sources keep running.
+Invalid edits leave the last valid rules active. Unchanged rules retain any
+watchdog timer and missed-line count. Changes to `[[sources]]`,
+`[destinations.*]`, or `[general]` take effect on restart.
 
 ## Docker container logs
 

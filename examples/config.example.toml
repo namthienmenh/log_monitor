@@ -98,6 +98,10 @@ name = "heartbeat_watchdog"
 pattern = "HEARTBEAT_OK"
 destinations = ["all_file"]
 silence_timeout_secs = 60
+# Optional daily window in the monitor's local timezone.
+# silence_active_hours = "08:00-22:00"
+# Optional second threshold. Whichever threshold is reached first triggers an alert.
+# silence_max_missed_lines = 100
 silence_repeat_secs = 300
 silence_notify_recovered = true
 silence_destinations = ["telegram_ops", "slack_alerts"]

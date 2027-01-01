@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Duration as ChronoDuration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -23,7 +24,7 @@ pub enum ConfigError {
 }
 
 /// Top-level TOML configuration for `logmon`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct MonitorConfig {
     #[serde(default)]
     pub general: GeneralConfig,
@@ -35,7 +36,7 @@ pub struct MonitorConfig {
     pub rules: Vec<RuleConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct GeneralConfig {
     #[serde(default = "default_ingest_queue_size")]
     pub ingest_queue_size: usize,
@@ -68,7 +69,7 @@ impl Default for GeneralConfig {
 }
 
 /// Log source configuration used in `logmon watch` mode.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SourceConfig {
     Exec {
@@ -132,7 +133,7 @@ fn default_docker_discovery_interval_ms() -> NonZeroU64 {
     NonZeroU64::new(2_000).unwrap()
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SocketProtocol {
     #[default]
@@ -140,7 +141,7 @@ pub enum SocketProtocol {
     Udp,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SocketSourceConfig {
     pub name: String,
     pub listen: SocketAddr,
@@ -161,7 +162,7 @@ fn default_socket_max_line_bytes() -> NonZeroUsize {
 }
 
 /// Destination configuration: File, Telegram, or Webhook.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DestinationConfig {
     File(FileDestinationConfig),
@@ -187,7 +188,7 @@ impl DestinationConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct FileDestinationConfig {
     pub path: PathBuf,
     #[serde(default)]
@@ -241,7 +242,7 @@ impl FileDestinationConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct SpamGuardConfig {
     #[serde(default = "default_cooldown_secs")]
     pub cooldown_secs: u64,
@@ -264,7 +265,7 @@ impl Default for SpamGuardConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TelegramDestinationConfig {
     #[serde(default)]
     pub bot_token_env: Option<String>,
@@ -298,7 +299,7 @@ pub enum WebhookProvider {
     Discord,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct WebhookDestinationConfig {
     #[serde(default)]
     pub url_env: Option<String>,
@@ -358,7 +359,7 @@ impl StreamFilter {
 }
 
 /// Field matcher definition: accepts either a shorthand string or a detailed table.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum FieldMatchConfig {
     Simple(String),
@@ -384,7 +385,7 @@ impl FieldMatchConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct RuleConfig {
     pub name: String,
     #[serde(default)]
@@ -408,11 +409,107 @@ pub struct RuleConfig {
     #[serde(default)]
     pub silence_timeout_secs: Option<u64>,
     #[serde(default)]
+    pub silence_max_missed_lines: Option<u64>,
+    #[serde(default)]
+    pub silence_active_hours: Option<ActiveHours>,
+    #[serde(default)]
     pub silence_repeat_secs: Option<u64>,
     #[serde(default = "default_true")]
     pub silence_notify_recovered: bool,
     #[serde(default)]
     pub silence_destinations: Vec<String>,
+}
+
+/// Daily local-time window for silence alerts.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct ActiveHours {
+    start: NaiveTime,
+    end: NaiveTime,
+}
+
+impl TryFrom<String> for ActiveHours {
+    type Error = &'static str;
+
+    fn try_from(spec: String) -> Result<Self, Self::Error> {
+        let error = "silence_active_hours must use HH:MM-HH:MM";
+        let (start, end) = spec.split_once('-').ok_or(error)?;
+        let start = parse_hh_mm(start.trim()).ok_or(error)?;
+        let end = parse_hh_mm(end.trim()).ok_or(error)?;
+        Ok(Self { start, end })
+    }
+}
+
+fn parse_hh_mm(text: &str) -> Option<NaiveTime> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 5
+        || bytes[2] != b':'
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return None;
+    }
+    let hour = (bytes[0] - b'0') as u32 * 10 + (bytes[1] - b'0') as u32;
+    let minute = (bytes[3] - b'0') as u32 * 10 + (bytes[4] - b'0') as u32;
+    NaiveTime::from_hms_opt(hour, minute, 0)
+}
+
+fn resolve_local_utc<Tz: TimeZone>(
+    tz: &Tz,
+    date: NaiveDate,
+    time: NaiveTime,
+) -> Option<DateTime<Utc>> {
+    let naive = date.and_time(time);
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+        LocalResult::Ambiguous(earliest, _) => Some(earliest.with_timezone(&Utc)),
+        LocalResult::None => {
+            // Spring-forward DST gap: advance to the first valid local minute after the gap.
+            for minutes in 1..=180 {
+                let candidate = naive + ChronoDuration::minutes(minutes);
+                match tz.from_local_datetime(&candidate) {
+                    LocalResult::Single(dt) => return Some(dt.with_timezone(&Utc)),
+                    LocalResult::Ambiguous(earliest, _) => {
+                        return Some(earliest.with_timezone(&Utc))
+                    }
+                    LocalResult::None => {}
+                }
+            }
+            None
+        }
+    }
+}
+
+impl ActiveHours {
+    pub(crate) fn is_all_day(self) -> bool {
+        self.start == self.end
+    }
+
+    /// Identifies the date the current window opened, including overnight windows and DST transitions.
+    pub(crate) fn window_date<Tz: TimeZone>(self, local: DateTime<Tz>) -> Option<NaiveDate> {
+        let now_utc = local.with_timezone(&Utc);
+        let tz = local.timezone();
+        let today = local.date_naive();
+
+        for date in [today.pred_opt(), Some(today), today.succ_opt()]
+            .into_iter()
+            .flatten()
+        {
+            let end_date = if self.start < self.end {
+                date
+            } else {
+                date.succ_opt()?
+            };
+            let start_utc = resolve_local_utc(&tz, date, self.start)?;
+            let end_utc = resolve_local_utc(&tz, end_date, self.end)?;
+            if start_utc <= now_utc && now_utc < end_utc {
+                return Some(date);
+            }
+        }
+        None
+    }
 }
 
 impl MonitorConfig {
@@ -523,16 +620,22 @@ impl MonitorConfig {
                     )));
                 }
             }
-            if let Some(timeout) = rule.silence_timeout_secs {
-                if timeout == 0 {
+            for (setting, value) in [
+                ("silence_timeout_secs", rule.silence_timeout_secs),
+                ("silence_max_missed_lines", rule.silence_max_missed_lines),
+            ] {
+                let Some(value) = value else {
+                    continue;
+                };
+                if value == 0 {
                     return Err(ConfigError::Validation(format!(
-                        "rule '{}' silence_timeout_secs must be > 0",
+                        "rule '{}' {setting} must be > 0",
                         rule.name
                     )));
                 }
                 if rule.silence_destinations.is_empty() && rule.destinations.is_empty() {
                     return Err(ConfigError::Validation(format!(
-                        "rule '{}' has silence_timeout_secs but no destination configured",
+                        "rule '{}' has {setting} but no destination configured",
                         rule.name
                     )));
                 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use crate::json_extract::FieldSchema;
 use crate::matcher::MatcherEngine;
 use crate::reader::IngestSender;
 use crate::template::CompiledTemplate;
-use crate::watchdog::WatchdogSpec;
+use crate::watchdog::{spawn_watchdog, WatchdogSpec};
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
@@ -28,11 +28,23 @@ pub enum PipelineError {
     DestinationIo { name: String, source: io::Error },
     #[error("failed to spawn matcher worker {worker}: {source}")]
     MatcherSpawn { worker: usize, source: io::Error },
+    #[error("failed to spawn watchdog worker: {0}")]
+    WatchdogSpawn(io::Error),
+}
+
+struct Routing {
+    revision: u64,
+    matcher: MatcherEngine,
+    watchdog: WatchdogSpec,
 }
 
 /// Complete running log-monitoring pipeline:
 /// `Ingest Queue -> Matcher Workers -> Per-Destination Bounded Queues & Worker Threads + Watchdog`.
 pub struct Pipeline {
+    config: MonitorConfig,
+    dest_name_to_id: HashMap<String, usize>,
+    template_fields: BTreeSet<String>,
+    routing: Arc<RwLock<Routing>>,
     ingest_sender: Option<IngestSender>,
     ingest_dropped: Arc<AtomicU64>,
     dest_handles: Vec<DestinationHandle>,
@@ -46,29 +58,39 @@ impl Pipeline {
     pub fn start(config: &MonitorConfig) -> Result<Self, PipelineError> {
         config.validate()?;
 
-        // 1. Collect all JSON fields required by rules and destination templates.
-        let mut json_fields = BTreeSet::new();
-        for rule in &config.rules {
-            for field in rule.fields.keys() {
-                json_fields.insert(field.clone());
-            }
-        }
+        let mut template_fields = BTreeSet::new();
         for dest in config.destinations.values() {
             if let Some(tpl) = dest.template() {
-                CompiledTemplate::collect_json_fields(tpl, &mut json_fields);
+                CompiledTemplate::collect_json_fields(tpl, &mut template_fields);
             }
         }
-        let schema = Arc::new(FieldSchema::build(json_fields.iter().map(String::as_str)));
+        let dest_name_to_id: HashMap<_, _> = config
+            .destinations
+            .keys()
+            .enumerate()
+            .map(|(id, name)| (name.clone(), id))
+            .collect();
+        let watchdog = WatchdogSpec::from_rules(&config.rules, &dest_name_to_id);
+        let matcher = MatcherEngine::compile(
+            &config.rules,
+            &dest_name_to_id,
+            matcher_schema(config, &template_fields),
+            &watchdog.slots,
+        )?;
+        let routing = Arc::new(RwLock::new(Routing {
+            revision: 0,
+            matcher,
+            watchdog,
+        }));
 
-        // 2. Spawn one dedicated worker thread + bounded queue per Destination.
-        let mut dest_name_to_id = HashMap::with_capacity(config.destinations.len());
+        // Template field IDs stay at the front of the matcher schema across reloads.
+        let schema = Arc::new(FieldSchema::build(
+            template_fields.iter().map(String::as_str),
+        ));
         let mut dest_handles = Vec::with_capacity(config.destinations.len());
         let mut dest_threads = Vec::with_capacity(config.destinations.len());
 
         for (dest_name, dest_cfg) in &config.destinations {
-            let id = dest_handles.len();
-            dest_name_to_id.insert(dest_name.clone(), id);
-
             let (dest_box, idle_tick): (Box<dyn LogDestination>, Duration) = match dest_cfg {
                 DestinationConfig::File(file_cfg) => {
                     let d = FileDestination::new(dest_name.clone(), file_cfg, Arc::clone(&schema))
@@ -105,32 +127,6 @@ impl Pipeline {
             dest_threads.push(thread_handle);
         }
 
-        // 3. Build Watchdog spec (lock-free AtomicU64 slots shared with Matcher).
-        let watchdog_spec = WatchdogSpec::from_rules(&config.rules, &dest_name_to_id);
-        let matcher_engine = MatcherEngine::compile(
-            &config.rules,
-            &dest_name_to_id,
-            Arc::clone(&schema),
-            &watchdog_spec.slots,
-        )?;
-
-        let (watchdog_shutdown_tx, watchdog_thread) = if watchdog_spec.is_empty() {
-            (None, None)
-        } else {
-            let (wd_tx, wd_rx) = bounded::<()>(1);
-            let wd_dests = dest_handles.clone();
-            let handle = watchdog_spec.spawn(
-                config.general.watchdog_tick_ms,
-                wd_rx,
-                move |dest_id, env| {
-                    if let Some(dest) = wd_dests.get(dest_id) {
-                        dest.try_send(env);
-                    }
-                },
-            );
-            (Some(wd_tx), Some(handle))
-        };
-
         // All readers and matcher workers share a bounded MPMC ingest queue.
         let (ingest_tx, ingest_rx) = bounded::<LogEvent>(config.general.ingest_queue_size.max(64));
         let ingest_dropped = Arc::new(AtomicU64::new(0));
@@ -140,7 +136,6 @@ impl Pipeline {
             config.general.strip_ansi,
         );
 
-        let matcher_engine = Arc::new(matcher_engine);
         let matcher_dests = Arc::new(dest_handles.clone());
         let drop_report_interval =
             Duration::from_secs(config.general.drop_report_interval_secs.max(5));
@@ -152,18 +147,22 @@ impl Pipeline {
             .collect();
 
         let mut pipeline = Self {
+            config: config.clone(),
+            dest_name_to_id,
+            template_fields,
+            routing: Arc::clone(&routing),
             ingest_sender: Some(ingest_sender),
             ingest_dropped,
             dest_handles,
             matcher_threads: Vec::new(),
-            watchdog_shutdown_tx,
-            watchdog_thread,
+            watchdog_shutdown_tx: None,
+            watchdog_thread: None,
             dest_threads,
         };
 
         for worker in 0..config.general.matcher_workers {
             let rx = ingest_rx.clone();
-            let engine = Arc::clone(&matcher_engine);
+            let routing = Arc::clone(&routing);
             let dests = Arc::clone(&matcher_dests);
             // Only one worker reports and resets the counters shared by the pipeline.
             let drop_reporter = (worker == 0).then(|| {
@@ -175,7 +174,7 @@ impl Pipeline {
             let handle = thread::Builder::new()
                 .name(format!("logmon-matcher-{worker}"))
                 .spawn(move || {
-                    let mut scratch = engine.new_scratch();
+                    let mut scratch = None;
                     let mut last_drop_report = Instant::now();
                     let dispatch = |dest_id: usize, env| {
                         dests[dest_id].try_send(env);
@@ -184,9 +183,17 @@ impl Pipeline {
                     loop {
                         match rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(event) => {
-                                engine.evaluate(event, &mut scratch, dispatch);
+                                let routing = routing.read().unwrap();
+                                let (revision, scratch) = scratch.get_or_insert_with(|| {
+                                    (routing.revision, routing.matcher.new_scratch())
+                                });
+                                if *revision != routing.revision {
+                                    *revision = routing.revision;
+                                    *scratch = routing.matcher.new_scratch();
+                                }
+                                routing.matcher.evaluate(event, scratch, dispatch);
                                 for event in rx.try_iter().take(255) {
-                                    engine.evaluate(event, &mut scratch, dispatch);
+                                    routing.matcher.evaluate(event, scratch, dispatch);
                                 }
                             }
                             Err(RecvTimeoutError::Timeout) => {}
@@ -212,7 +219,81 @@ impl Pipeline {
             }
         }
 
+        let (wd_tx, wd_rx) = bounded::<()>(1);
+        let watchdog_thread = spawn_watchdog(config.general.watchdog_tick_ms, wd_rx, move || {
+            routing.read().unwrap().watchdog.check(|dest_id, env| {
+                matcher_dests[dest_id].try_send(env);
+            });
+        });
+        match watchdog_thread {
+            Ok(handle) => {
+                pipeline.watchdog_shutdown_tx = Some(wd_tx);
+                pipeline.watchdog_thread = Some(handle);
+            }
+            Err(err) => {
+                pipeline.shutdown();
+                return Err(PipelineError::WatchdogSpawn(err));
+            }
+        }
+
         Ok(pipeline)
+    }
+
+    /// Replace the rules atomically. Existing inputs, destinations, and unchanged watchdogs stay live.
+    pub fn reload_rules(&mut self, config: MonitorConfig) -> Result<bool, ConfigError> {
+        config.validate()?;
+        if config.sources != self.config.sources
+            || config.destinations != self.config.destinations
+            || config.general != self.config.general
+        {
+            return Err(ConfigError::Validation(
+                "changes to sources, destinations, or general settings require a restart".into(),
+            ));
+        }
+        if config.rules == self.config.rules {
+            return Ok(false);
+        }
+
+        let (revision, reusable) = {
+            let routing = self.routing.read().unwrap();
+            let previous: HashMap<_, _> = self
+                .config
+                .rules
+                .iter()
+                .map(|r| (r.name.as_str(), r))
+                .collect();
+            let reusable = config
+                .rules
+                .iter()
+                .filter_map(|rule| {
+                    let name = rule.name.as_str();
+                    if previous.get(name).copied() == Some(rule) {
+                        routing
+                            .watchdog
+                            .slots
+                            .get(name)
+                            .map(|entry| (name, Arc::clone(entry)))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            (routing.revision + 1, reusable)
+        };
+        let watchdog = WatchdogSpec::build(&config.rules, &self.dest_name_to_id, &reusable);
+        let matcher = MatcherEngine::compile(
+            &config.rules,
+            &self.dest_name_to_id,
+            matcher_schema(&config, &self.template_fields),
+            &watchdog.slots,
+        )?;
+        *self.routing.write().unwrap() = Routing {
+            revision,
+            matcher,
+            watchdog,
+        };
+        self.config = config;
+        Ok(true)
     }
 
     pub fn ingest_sender(&self) -> IngestSender {
@@ -260,11 +341,21 @@ impl Pipeline {
     }
 }
 
-fn report_drops(
-    ingest_dropped: &AtomicU64,
-    dests: &[DestinationHandle],
-    alert_dest_ids: &[usize],
-) {
+fn matcher_schema(config: &MonitorConfig, template_fields: &BTreeSet<String>) -> Arc<FieldSchema> {
+    let rule_fields: BTreeSet<_> = config
+        .rules
+        .iter()
+        .flat_map(|rule| rule.fields.keys())
+        .collect();
+    Arc::new(FieldSchema::build(
+        template_fields
+            .iter()
+            .chain(rule_fields)
+            .map(String::as_str),
+    ))
+}
+
+fn report_drops(ingest_dropped: &AtomicU64, dests: &[DestinationHandle], alert_dest_ids: &[usize]) {
     let mut parts = Vec::new();
     let ing = ingest_dropped.swap(0, Ordering::Relaxed);
     if ing > 0 {

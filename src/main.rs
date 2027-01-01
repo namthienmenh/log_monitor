@@ -1,15 +1,16 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
-use log_monitor::config::{MonitorConfig, SourceConfig};
+use log_monitor::config::{ConfigError, MonitorConfig, SourceConfig};
 use log_monitor::pipeline::Pipeline;
 use log_monitor::reader::docker_reader::run_docker_reader;
 use log_monitor::reader::exec_reader::{run_exec_reader, ExecOptions};
@@ -172,7 +173,14 @@ fn main() -> ExitCode {
             }
         }
         Commands::Watch { config } => {
-            let cfg = match MonitorConfig::from_file(&config) {
+            let config_text = match fs::read_to_string(&config) {
+                Ok(content) => content,
+                Err(err) => {
+                    eprintln!("[logmon] failed to read {}: {err}", config.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let cfg = match MonitorConfig::from_toml_str(&config_text) {
                 Ok(c) => c,
                 Err(err) => {
                     eprintln!("[logmon] {err}");
@@ -200,7 +208,7 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            let pipeline = match Pipeline::start(&cfg) {
+            let mut pipeline = match Pipeline::start(&cfg) {
                 Ok(p) => p,
                 Err(err) => {
                     eprintln!("[logmon] failed to start pipeline: {err}");
@@ -302,6 +310,13 @@ fn main() -> ExitCode {
                 reader_threads.push(handle);
             }
 
+            watch_config(
+                &config,
+                config_text,
+                &mut pipeline,
+                &reader_threads,
+                &stop_flag,
+            );
             for handle in reader_threads {
                 let _ = handle.join();
             }
@@ -309,5 +324,50 @@ fn main() -> ExitCode {
             pipeline.shutdown();
             ExitCode::SUCCESS
         }
+    }
+}
+
+fn watch_config(
+    path: &Path,
+    mut last_seen: String,
+    pipeline: &mut Pipeline,
+    readers: &[thread::JoinHandle<()>],
+    stop: &AtomicBool,
+) {
+    let mut last_check = Instant::now();
+    let mut read_failed = false;
+    while !stop.load(Ordering::Relaxed) && readers.iter().any(|reader| !reader.is_finished()) {
+        if last_check.elapsed() >= Duration::from_secs(1) {
+            last_check = Instant::now();
+            match fs::read_to_string(path) {
+                Ok(text) => {
+                    read_failed = false;
+                    if text != last_seen {
+                        let result = MonitorConfig::from_toml_str(&text)
+                            .and_then(|config| pipeline.reload_rules(config));
+                        match result {
+                            Ok(true) => {
+                                eprintln!("[logmon] reloaded rules from {}", path.display())
+                            }
+                            Ok(false) => {}
+                            Err(ConfigError::Parse(err)) => {
+                                eprintln!("[logmon] rule reload rejected: {}", err.message());
+                            }
+                            Err(err) => eprintln!("[logmon] rule reload rejected: {err}"),
+                        }
+                        last_seen = text;
+                    }
+                }
+                Err(err) if !read_failed => {
+                    read_failed = true;
+                    eprintln!(
+                        "[logmon] failed to read {} for reload: {err}",
+                        path.display()
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }

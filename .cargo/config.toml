@@ -1,0 +1,9 @@
+# Default to the Ubuntu GNU (glibc) target for optimal multi-threaded
+# allocator and SIMD string/memory performance.
+[build]
+target = "x86_64-unknown-linux-gnu"
+
+[target.x86_64-unknown-linux-gnu]
+linker = "gcc"
+# Uncomment below if deploying exclusively on the same CPU architecture as the build host:
+# rustflags = ["-C", "target-cpu=native"]

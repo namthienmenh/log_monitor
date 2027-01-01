@@ -1,7 +1,8 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::process::Command;
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -246,6 +247,62 @@ silence_destinations = ["wh"]
 }
 
 #[test]
+fn end_to_end_watchdog_counts_consecutive_misses_for_eligible_logs() {
+    let dir = tempdir().unwrap();
+    let alerts = dir.path().join("alerts.log");
+    let toml = format!(
+        r#"
+[destinations.alerts]
+type = "file"
+path = "{}"
+
+[[rules]]
+name = "heartbeat"
+sources = ["worker"]
+streams = ["stdout"]
+pattern = "HEARTBEAT"
+fields = {{ status = "ready" }}
+silence_max_missed_lines = 2
+silence_destinations = ["alerts"]
+"#,
+        alerts.display()
+    );
+    let cfg = MonitorConfig::from_toml_str(&toml).unwrap();
+    let pipeline = Pipeline::start(&cfg).unwrap();
+    let ingest = pipeline.ingest_sender();
+    let worker = Arc::<str>::from("worker");
+    let other = Arc::<str>::from("other");
+    let heartbeat = r#"{"message":"HEARTBEAT","status":"ready"}"#;
+
+    for (source, stream, line) in [
+        (&worker, StreamKind::Stdout, "starting"),
+        (&other, StreamKind::Stdout, "unrelated source"),
+        (&worker, StreamKind::Stderr, "unrelated stream"),
+        (&worker, StreamKind::Stdout, heartbeat),
+        (&worker, StreamKind::Stdout, "still working"),
+        (
+            &worker,
+            StreamKind::Stdout,
+            r#"{"message":"HEARTBEAT","status":"pending"}"#,
+        ),
+        (&worker, StreamKind::Stdout, "no duplicate alert"),
+        (&worker, StreamKind::Stdout, heartbeat),
+        (&worker, StreamKind::Stdout, "working"),
+        (&worker, StreamKind::Stdout, "HEARTBEAT without JSON fields"),
+    ] {
+        ingest.push_line(source, stream, line.to_string());
+    }
+    pipeline.shutdown();
+
+    let output = fs::read_to_string(alerts).unwrap();
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 3, "{output}");
+    assert!(lines[0].contains("has not matched 2 consecutive log lines"));
+    assert!(lines[1].contains("Watchdog recovered"));
+    assert!(lines[2].contains("has not matched 2 consecutive log lines"));
+}
+
+#[test]
 fn end_to_end_exec_reader_captures_stdout_stderr_and_exit_code() {
     let dir = tempdir().unwrap();
     let out_log = dir.path().join("out.log");
@@ -445,4 +502,104 @@ destinations = ["selected"]
         expected.sort_unstable();
         assert_eq!(lines, expected);
     }
+}
+
+#[test]
+fn watch_reloads_rules_on_an_open_connection_and_keeps_last_valid_rules() {
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("logmon.toml");
+    let next_config = dir.path().join("logmon.next");
+    let log = dir.path().join("out.log");
+    let stderr = dir.path().join("stderr");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+
+    let save = |name: &str, condition: &str| {
+        fs::write(
+            &next_config,
+            format!(
+                r#"
+[[sources]]
+type = "socket"
+name = "input"
+listen = "{address}"
+
+[destinations.out]
+type = "file"
+path = "{}"
+template = "{{label}}/{{rule}}"
+flush_interval_ms = 50
+
+[[rules]]
+name = "{name}"
+{condition}
+destinations = ["out"]
+"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::rename(&next_config, &config).unwrap();
+    };
+    save("old", r#"pattern = "OLD""#);
+
+    struct RunningWatch(Child);
+    impl Drop for RunningWatch {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = RunningWatch(
+        Command::new(env!("CARGO_BIN_EXE_logmon"))
+            .args(["watch", "-c"])
+            .arg(&config)
+            .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut client = loop {
+        if let Ok(client) = TcpStream::connect(address) {
+            break client;
+        }
+        assert!(
+            Instant::now() < deadline && child.0.try_wait().unwrap().is_none(),
+            "watch did not listen: {}",
+            fs::read_to_string(&stderr).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let wait_for = |path: &Path, expected: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            if text.contains(expected) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing {expected:?} in {text:?}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    writeln!(client, "{}", r#"{"label":"OLD"}"#).unwrap();
+    wait_for(&log, "OLD/old");
+
+    save("bad", r#"pattern = "[""#);
+    wait_for(&stderr, "rule reload rejected");
+    writeln!(client, "{}", r#"{"label":"OLD-still-active"}"#).unwrap();
+    wait_for(&log, "OLD-still-active/old");
+
+    save(
+        "new",
+        r#"fields = { a = "ready" }
+silence_timeout_secs = 1"#,
+    );
+    wait_for(&stderr, "reloaded rules from");
+    writeln!(client, "{}", r#"{"label":"OLD-after-reload"}"#).unwrap();
+    writeln!(client, "{}", r#"{"label":"NEW","a":"ready"}"#).unwrap();
+    wait_for(&log, "NEW/new");
+    assert!(!fs::read_to_string(&log).unwrap().contains("OLD-after-reload"));
+    wait_for(&log, "Watchdog silence alert: rule 'new'");
 }

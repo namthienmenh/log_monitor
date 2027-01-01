@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use regex::{Regex, RegexBuilder, RegexSet};
@@ -9,6 +7,7 @@ use regex::{Regex, RegexBuilder, RegexSet};
 use crate::config::{ConfigError, MatchMode, RuleConfig, StreamFilter};
 use crate::event::{DestinationEnvelope, LogEvent};
 use crate::json_extract::FieldSchema;
+use crate::watchdog::WatchdogEntry;
 
 /// Returns true if a pattern string contains regex metacharacters.
 #[inline]
@@ -84,7 +83,7 @@ struct CompiledRule {
     line_condition: LineCondition,
     field_conditions: Vec<CompiledFieldCondition>,
     dest_ids: Vec<usize>,
-    watchdog_slot: Option<Arc<AtomicU64>>,
+    watchdog: Option<Arc<WatchdogEntry>>,
     stop_on_match: bool,
 }
 
@@ -128,7 +127,7 @@ impl MatcherEngine {
         rules: &[RuleConfig],
         dest_name_to_id: &HashMap<String, usize>,
         schema: Arc<FieldSchema>,
-        watchdog_slots: &HashMap<String, Arc<AtomicU64>>,
+        watchdog_slots: &HashMap<String, Arc<WatchdogEntry>>,
     ) -> Result<Self, ConfigError> {
         let mut lit_cs_patterns: Vec<String> = Vec::new();
         let mut lit_ci_patterns: Vec<String> = Vec::new();
@@ -198,7 +197,7 @@ impl MatcherEngine {
                 line_condition,
                 field_conditions,
                 dest_ids,
-                watchdog_slot: watchdog_slots.get(&rule.name).cloned(),
+                watchdog: watchdog_slots.get(&rule.name).cloned(),
                 stop_on_match: rule.stop_on_match,
             });
         }
@@ -290,7 +289,6 @@ impl MatcherEngine {
         let mut shared_event: Option<Arc<LogEvent>> = None;
         let mut parsed_json_attempted = event_opt.as_ref().unwrap().fields.is_some();
         let mut extracted_fields = event_opt.as_ref().unwrap().fields.clone();
-        let mut now_ms_cached: Option<u64> = None;
 
         for rule in &self.rules {
             let current_ref = shared_event
@@ -308,6 +306,9 @@ impl MatcherEngine {
                 LineCondition::Regex(id) => scratch.regex_hits[id],
             };
             if !line_ok {
+                if let Some(watchdog) = &rule.watchdog {
+                    watchdog.record_miss(&mut dispatch);
+                }
                 continue;
             }
 
@@ -323,24 +324,23 @@ impl MatcherEngine {
                         }
                     }
                 }
-                let Some(fields) = extracted_fields.as_deref() else {
-                    continue;
-                };
-                let fields_ok = rule.field_conditions.iter().all(|cond| {
-                    fields
-                        .get(cond.field_id)
-                        .map(|val| cond.matcher.is_match(val))
-                        .unwrap_or(false)
+                let fields_ok = extracted_fields.as_deref().is_some_and(|fields| {
+                    rule.field_conditions.iter().all(|cond| {
+                        fields
+                            .get(cond.field_id)
+                            .is_some_and(|val| cond.matcher.is_match(val))
+                    })
                 });
                 if !fields_ok {
+                    if let Some(watchdog) = &rule.watchdog {
+                        watchdog.record_miss(&mut dispatch);
+                    }
                     continue;
                 }
             }
 
-            // Rule matched! Update lock-free watchdog timestamp if configured.
-            if let Some(slot) = &rule.watchdog_slot {
-                let now = *now_ms_cached.get_or_insert_with(current_epoch_ms);
-                slot.fetch_max(now, Ordering::Relaxed);
+            if let Some(watchdog) = &rule.watchdog {
+                watchdog.record_match(&mut dispatch);
             }
 
             // Move `event` into Arc once without cloning its String payload.
@@ -370,14 +370,6 @@ impl MatcherEngine {
             }
         }
     }
-}
-
-#[inline]
-pub fn current_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
