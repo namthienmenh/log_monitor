@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use signal_hook::consts::{SIGINT, SIGTERM};
 
 use log_monitor::config::{ConfigError, MonitorConfig, SourceConfig};
@@ -20,11 +20,48 @@ use log_monitor::reader::journald_reader::run_journald_reader;
 use log_monitor::reader::socket_reader::SocketReader;
 use log_monitor::reader::stdin_reader::run_stdin_reader;
 
+const CONFIG_GUIDE_MD: &str = include_str!("../CONFIG_GUIDE.md");
+const SAMPLE_EXAMPLE_TOML: &str = include_str!("../examples/config.example.toml");
+const SAMPLE_HTTP_TOML: &str = include_str!("../examples/config.http.toml");
+const SAMPLE_SOCKET_TOML: &str = include_str!("../examples/config.socket.toml");
+
+const ROOT_AFTER_HELP: &str = "\
+CONFIGURATION & AI AGENT REFERENCE:
+  Sources (watch mode): exec, file, journald, socket (tcp/udp), docker, http
+  Destinations:         file (rotating + zip), telegram, webhook (generic/slack/discord)
+  Rule matching:        match_all, pattern (auto/literal/regex), JSON fields, silence watchdog
+
+  Print full TOML schema, validation rules, and recipes (ideal for AI agents):
+    logmon config-guide
+    logmon config-guide --sample http
+    logmon config-guide --sample example
+    logmon config-guide --sample socket
+
+  Always verify generated configs before starting:
+    logmon validate -c /path/to/config.toml";
+
+const WATCH_AFTER_HELP: &str = "\
+CONFIG NOTES:
+  Requires at least one [[sources]] and one [destinations.<name>] entry.
+  Edits to [[rules]] are hot-reloaded every ~1s without restarting readers.
+  Run `logmon config-guide` for the full schema or `logmon config-guide --sample http` for an HTTP healthcheck starter.";
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SampleKind {
+    /// Multi-source sample (journald, file, docker, http, telegram, webhook, watchdog).
+    Example,
+    /// HTTP healthcheck sample using the silence watchdog flow.
+    Http,
+    /// Log4j2 TCP/UDP socket appender sample.
+    Socket,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "logmon",
     version,
-    about = "High-speed, non-blocking log monitor with pattern routing, JSON field matching, daily-size zip rotation, alerts, and watchdog."
+    about = "High-speed, non-blocking log monitor with pattern routing, JSON field matching, daily-size zip rotation, alerts, and watchdog.",
+    after_help = ROOT_AFTER_HELP
 )]
 struct Cli {
     #[command(subcommand)]
@@ -64,6 +101,7 @@ enum Commands {
         passthrough: bool,
     },
     /// Run in daemon mode monitoring all `[[sources]]` (exec, file, journald, socket, docker, http).
+    #[command(after_help = WATCH_AFTER_HELP)]
     Watch {
         /// Path to TOML configuration file.
         #[arg(short, long)]
@@ -74,6 +112,12 @@ enum Commands {
         /// Path to TOML configuration file.
         #[arg(short, long)]
         config: PathBuf,
+    },
+    /// Print the full TOML configuration guide (or a starter sample) for humans and AI agents.
+    ConfigGuide {
+        /// Print a ready-to-edit TOML sample instead of the Markdown reference guide.
+        #[arg(short, long, value_enum)]
+        sample: Option<SampleKind>,
     },
 }
 
@@ -99,6 +143,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::ConfigGuide { sample } => {
+            let text = match sample {
+                None => CONFIG_GUIDE_MD,
+                Some(SampleKind::Example) => SAMPLE_EXAMPLE_TOML,
+                Some(SampleKind::Http) => SAMPLE_HTTP_TOML,
+                Some(SampleKind::Socket) => SAMPLE_SOCKET_TOML,
+            };
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
         Commands::Run {
             config,
             source,

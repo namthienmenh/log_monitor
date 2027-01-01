@@ -31,6 +31,10 @@ cargo build --release
 # Validate config
 ./target/x86_64-unknown-linux-gnu/release/logmon validate -c examples/config.example.toml
 
+# Print full TOML schema & AI config reference (or starter samples) directly from the binary
+./target/x86_64-unknown-linux-gnu/release/logmon config-guide
+./target/x86_64-unknown-linux-gnu/release/logmon config-guide --sample http
+
 # Wrap a command (works with tmux, pm2, systemd)
 ./target/x86_64-unknown-linux-gnu/release/logmon run -c app.toml --source my-app -- python3 -u worker.py
 
@@ -189,6 +193,8 @@ Keep the example's loopback bind when both processes run on the same host.
 [Log4j2 Layouts](https://logging.apache.org/log4j/2.x/manual/layouts.html)
 
 ## HTTP healthcheck source
+
+See [CONFIG_GUIDE.md](CONFIG_GUIDE.md) for the full TOML schema (also embedded in `logmon config-guide`) and [examples/config.http.toml](examples/config.http.toml) for a ready-to-use HTTP healthcheck starter.
 
 Add an `http` source in `watch` mode to poll an application endpoint and alert
 through the same silence watchdog flow when the app is down or unhealthy (for

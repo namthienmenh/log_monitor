@@ -805,3 +805,32 @@ destinations = ["out"]
     );
     assert!(MonitorConfig::from_toml_str(&bad_method).is_err());
 }
+
+#[test]
+fn cli_help_and_config_guide_embed_valid_docs_and_samples() {
+    let bin = env!("CARGO_BIN_EXE_logmon");
+
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("config-guide"));
+    assert!(help_text.contains("logmon validate -c"));
+
+    let guide = Command::new(bin).arg("config-guide").output().unwrap();
+    assert!(guide.status.success());
+    let guide_text = String::from_utf8(guide.stdout).unwrap();
+    assert!(guide_text.contains("Mandatory Workflow for AI Agents"));
+    assert!(guide_text.contains("type = \"http\""));
+    assert!(guide_text.contains("silence_max_missed_lines"));
+
+    for sample in ["example", "http", "socket"] {
+        let out = Command::new(bin)
+            .args(["config-guide", "--sample", sample])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sample {sample} failed");
+        let toml_text = String::from_utf8(out.stdout).unwrap();
+        MonitorConfig::from_toml_str(&toml_text)
+            .unwrap_or_else(|err| panic!("embedded sample '{sample}' failed validation: {err}"));
+    }
+}
