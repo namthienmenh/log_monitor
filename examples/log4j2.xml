@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Configuration>
+  <Appenders>
+    <Socket name="Logmon" host="127.0.0.1" port="4560" protocol="TCP"
+            immediateFlush="true">
+      <JsonTemplateLayout eventTemplateUri="classpath:LogstashJsonEventLayoutV1.json"/>
+    </Socket>
+  </Appenders>
+  <Loggers>
+    <Root level="info">
+      <AppenderRef ref="Logmon"/>
+    </Root>
+  </Loggers>
+</Configuration>

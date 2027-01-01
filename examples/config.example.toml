@@ -1,0 +1,95 @@
+[general]
+ingest_queue_size = 65536
+# Set to 1 to preserve ingest order. Parallel matching can reorder lines.
+matcher_workers = 2
+strip_ansi = true
+watchdog_tick_ms = 500
+drop_report_interval_secs = 30
+drop_alert_destinations = ["telegram_ops"]
+
+# ==============================================================================
+# Sources (used in `logmon watch -c config.toml` mode)
+# ==============================================================================
+
+[[sources]]
+type = "journald"
+name = "payment_systemd"
+unit = "payment.service"
+cursor_file = "/var/lib/logmon/payment.cursor"
+
+[[sources]]
+type = "file"
+name = "api_pm2"
+path = "/home/ubuntu/.pm2/logs/api-out.log"
+from_beginning = false
+
+# ==============================================================================
+# Destinations (each runs on its own thread with a bounded queue)
+# ==============================================================================
+
+[destinations.all_file]
+type = "file"
+path = "/var/log/logmon/all.log"
+archive_dir = "/var/log/logmon/archive"
+archive_prefix = "all"
+max_file_size_mb = 50
+retention_days = 90
+queue_size = 32768
+flush_interval_ms = 250
+
+[destinations.error_file]
+type = "file"
+path = "/var/log/logmon/error.log"
+archive_dir = "/var/log/logmon/archive"
+archive_prefix = "error"
+max_file_size_mb = 20
+retention_days = 90
+
+[destinations.telegram_ops]
+type = "telegram"
+bot_token_env = "TG_BOT_TOKEN"
+chat_id = "-1001234567890"
+parse_mode = "HTML"
+template = "<b>[{level}]</b> {component|app} ({source})\n{message}"
+[destinations.telegram_ops.spam_guard]
+cooldown_secs = 10
+burst_window_secs = 60
+burst_threshold = 5
+
+[destinations.slack_alerts]
+type = "webhook"
+provider = "slack"
+url_env = "SLACK_WEBHOOK_URL"
+template = "[{source}/{rule}] {message|raw}"
+
+# ==============================================================================
+# Rules (a single log line can match multiple rules and fan out to multiple dests)
+# ==============================================================================
+
+[[rules]]
+name = "archive_all"
+match_all = true
+destinations = ["all_file"]
+
+[[rules]]
+name = "literal_errors"
+# No regex metacharacters -> automatically uses SIMD Aho-Corasick literal search
+pattern = "ERROR"
+destinations = ["error_file", "telegram_ops"]
+
+[[rules]]
+name = "json_payment_critical"
+# sources = ["payment_systemd"] # Uncomment to restrict this rule to one input.
+# Match JSON fields (each field also auto-detects literal vs regex)
+fields = { level = "ERROR|CRITICAL", component = "payment" }
+pattern = "timeout"
+destinations = ["error_file", "telegram_ops", "slack_alerts"]
+
+[[rules]]
+name = "heartbeat_watchdog"
+pattern = "HEARTBEAT_OK"
+destinations = ["all_file"]
+silence_timeout_secs = 60
+silence_repeat_secs = 300
+silence_notify_recovered = true
+silence_destinations = ["telegram_ops", "slack_alerts"]

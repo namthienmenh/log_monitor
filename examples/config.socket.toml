@@ -1,0 +1,31 @@
+[general]
+matcher_workers = 2
+
+[[sources]]
+type = "socket"
+name = "log4j2"
+listen = "127.0.0.1:4560"
+protocol = "tcp"
+
+[destinations.java]
+type = "file"
+path = "./logs/java.log"
+
+[destinations.java_errors]
+type = "file"
+path = "./logs/java-errors.log"
+template = "[{level}] {logger_name}: {message}"
+
+[[rules]]
+name = "archive_java"
+sources = ["log4j2"]
+streams = ["socket"]
+match_all = true
+destinations = ["java"]
+
+[[rules]]
+name = "java_errors"
+sources = ["log4j2"]
+streams = ["socket"]
+fields = { level = { pattern = "^(ERROR|FATAL)$", mode = "regex" } }
+destinations = ["java_errors"]

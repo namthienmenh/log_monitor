@@ -1,0 +1,193 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::config::TelegramDestinationConfig;
+use crate::destination::spam_guard::{build_dedupe_key, SpamDecision, SpamGuard};
+use crate::destination::{resolve_secret, scrub_secret_in_text, LogDestination};
+use crate::event::{DestinationEnvelope, EventKind};
+use crate::json_extract::FieldSchema;
+use crate::template::{escape_html, truncate_chars, CompiledTemplate};
+
+const TELEGRAM_MAX_CHARS: usize = 3900;
+
+/// Telegram Bot API destination with template rendering, HTML safety, anti-spam, and retry/429 backoff.
+pub struct TelegramDestination {
+    name: String,
+    bot_token_env: Option<String>,
+    bot_token_file: Option<PathBuf>,
+    bot_token_inline: Option<String>,
+    chat_id: String,
+    api_base_url: String,
+    parse_mode: Option<String>,
+    template: Option<CompiledTemplate>,
+    schema: Arc<FieldSchema>,
+    max_retries: u32,
+    agent: ureq::Agent,
+    spam_guard: SpamGuard,
+}
+
+impl TelegramDestination {
+    pub fn new(
+        name: String,
+        config: &TelegramDestinationConfig,
+        schema: Arc<FieldSchema>,
+    ) -> Self {
+        let template = config
+            .template
+            .as_deref()
+            .map(|tpl| CompiledTemplate::compile(tpl, &schema));
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(config.timeout_secs.max(1)))
+            .build();
+
+        Self {
+            name,
+            bot_token_env: config.bot_token_env.clone(),
+            bot_token_file: config.bot_token_file.clone(),
+            bot_token_inline: config.bot_token.clone(),
+            chat_id: config.chat_id.clone(),
+            api_base_url: config.api_base_url.trim_end_matches('/').to_string(),
+            parse_mode: config.parse_mode.clone(),
+            template,
+            schema,
+            max_retries: config.max_retries,
+            agent,
+            spam_guard: SpamGuard::new(&config.spam_guard),
+        }
+    }
+
+    fn format_message(&self, envelope: &DestinationEnvelope, suppressed_prior: usize) -> String {
+        let is_html = self
+            .parse_mode
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("HTML"))
+            .unwrap_or(false);
+
+        let mut text = if let Some(tpl) = &self.template {
+            tpl.render(envelope, &self.schema, is_html)
+        } else {
+            let header = format!(
+                "[{} | {}]",
+                envelope.event.source,
+                envelope.matched_rule.as_deref().unwrap_or("alert")
+            );
+            let body = truncate_chars(envelope.event.match_text(), TELEGRAM_MAX_CHARS - 200);
+            if is_html {
+                format!("<b>{}</b>\n{}", escape_html(&header), escape_html(&body))
+            } else {
+                format!("{header}\n{body}")
+            }
+        };
+
+        if suppressed_prior > 0 {
+            let note = format!("\n(suppressed {suppressed_prior} similar events)");
+            text.push_str(&note);
+        }
+
+        if !is_html {
+            return truncate_chars(&text, TELEGRAM_MAX_CHARS);
+        }
+
+        // For HTML mode, avoid truncating mid-tag if template output exceeded limit.
+        if text.chars().count() > TELEGRAM_MAX_CHARS {
+            let plain = truncate_chars(envelope.event.match_text(), TELEGRAM_MAX_CHARS - 128);
+            return format!(
+                "<b>{}</b>\n{}",
+                escape_html(envelope.matched_rule.as_deref().unwrap_or(&envelope.event.source)),
+                escape_html(&plain)
+            );
+        }
+        text
+    }
+
+    fn send_text(&self, text: &str) {
+        let Some(token) = resolve_secret(
+            self.bot_token_env.as_deref(),
+            self.bot_token_file.as_deref(),
+            self.bot_token_inline.as_deref(),
+        ) else {
+            eprintln!(
+                "[logmon] telegram destination '{}' skipped: bot token not available",
+                self.name
+            );
+            return;
+        };
+
+        let url = format!("{}/bot{}/sendMessage", self.api_base_url, token);
+        let mut payload = json!({
+            "chat_id": self.chat_id,
+            "text": text,
+            "disable_web_page_preview": true,
+        });
+        if let Some(mode) = &self.parse_mode {
+            if !mode.is_empty() {
+                payload["parse_mode"] = json!(mode);
+            }
+        }
+
+        for attempt in 0..=self.max_retries {
+            match self.agent.post(&url).send_json(payload.clone()) {
+                Ok(_) => return,
+                Err(ureq::Error::Status(429, resp)) => {
+                    let retry_after = resp
+                        .into_json::<serde_json::Value>()
+                        .ok()
+                        .and_then(|v| v["parameters"]["retry_after"].as_u64())
+                        .unwrap_or(2)
+                        .min(30);
+                    if attempt < self.max_retries {
+                        thread::sleep(Duration::from_secs(retry_after));
+                        continue;
+                    }
+                    eprintln!(
+                        "[logmon] telegram destination '{}' rate-limited (429) after retries",
+                        self.name
+                    );
+                    return;
+                }
+                Err(ureq::Error::Status(code, resp)) if code >= 500 && attempt < self.max_retries => {
+                    let _ = resp.into_string();
+                    thread::sleep(Duration::from_millis(500 * (1 << attempt.min(4))));
+                }
+                Err(err) => {
+                    let safe_err = scrub_secret_in_text(&err.to_string(), &token);
+                    if attempt < self.max_retries && matches!(err, ureq::Error::Transport(_)) {
+                        thread::sleep(Duration::from_millis(500 * (1 << attempt.min(4))));
+                        continue;
+                    }
+                    eprintln!(
+                        "[logmon] telegram destination '{}' send failed: {safe_err}",
+                        self.name
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl LogDestination for TelegramDestination {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn handle(&mut self, envelope: DestinationEnvelope) {
+        let bypass = matches!(envelope.event.kind, EventKind::Alert { .. });
+        let key = build_dedupe_key(
+            envelope.matched_rule.as_deref(),
+            envelope.event.match_text(),
+        );
+
+        match self.spam_guard.check(&key, bypass) {
+            SpamDecision::Suppress => {}
+            SpamDecision::Send { suppressed_prior } => {
+                let text = self.format_message(&envelope, suppressed_prior);
+                self.send_text(&text);
+            }
+        }
+    }
+}
