@@ -31,6 +31,20 @@ from_beginning = false
 # discovery_interval_ms = 2000
 # from_beginning = false
 
+# [[sources]]
+# type = "http"
+# name = "api_health"
+# url = "http://127.0.0.1:8080/health"
+# method = "GET" # GET, HEAD, or POST (default: GET)
+# headers = { Authorization = "Bearer token" } # Optional
+# interval_secs = 10 # Polling interval in seconds (default: 10; or use interval_ms)
+# timeout_secs = 5 # Per-request timeout in seconds (default: 5; or use timeout_ms)
+# expected_status = [200] # Optional; omit to accept any 2xx (200..=299)
+# expected_body = "UP" # Optional; response body must contain this text
+# expected_body_case_insensitive = false
+# max_body_bytes = 4096 # Maximum response bytes read (default: 4096)
+# emit_mode = "always" # "always" (default, for silence rules) | "unhealthy" | "on_change"
+
 # ==============================================================================
 # Destinations (each runs on its own thread with a bounded queue)
 # ==============================================================================
@@ -105,3 +119,24 @@ silence_timeout_secs = 60
 silence_repeat_secs = 300
 silence_notify_recovered = true
 silence_destinations = ["telegram_ops", "slack_alerts"]
+
+# Example: HTTP healthcheck using the silence watchdog flow
+# Alerts if the app is down OR alive without returning "UP" in the response body.
+# [[rules]]
+# name = "api_health_watchdog"
+# sources = ["api_health"]
+# streams = ["http"]
+# fields = { healthy = "true" }
+# silence_timeout_secs = 30
+# silence_max_missed_lines = 3
+# silence_repeat_secs = 300
+# silence_notify_recovered = true
+# silence_destinations = ["telegram_ops", "slack_alerts"]
+#
+# Optional: log detailed failure payloads (status, error, body, latency_ms)
+# [[rules]]
+# name = "api_health_failures"
+# sources = ["api_health"]
+# streams = ["http"]
+# fields = { healthy = "false" }
+# destinations = ["error_file"]

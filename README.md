@@ -5,7 +5,7 @@ High-speed, non-blocking Rust log monitor for Docker containers and applications
 ## Architecture
 
 ```text
-Reader(s): exec (pipe/PTY) | stdin | file (inotify) | journald | socket (TCP/UDP) | Docker
+Reader(s): exec (pipe/PTY) | stdin | file (inotify) | journald | socket (TCP/UDP) | Docker | HTTP healthcheck
     │  try_send (non-blocking, drops + counts if full so the app never blocks)
     ▼
 Ingest Queue (bounded MPMC channel)
@@ -187,3 +187,52 @@ Use plaintext TCP or UDP with a text layout. For Log4j2's `JsonLayout`, set
 `compact="true"`, `eventEol="true"`, `complete="false"`, and `charset="UTF-8"`.
 Keep the example's loopback bind when both processes run on the same host.
 [Log4j2 Layouts](https://logging.apache.org/log4j/2.x/manual/layouts.html)
+
+## HTTP healthcheck source
+
+Add an `http` source in `watch` mode to poll an application endpoint and alert
+through the same silence watchdog flow when the app is down or unhealthy (for
+example, alive with HTTP 200 but not returning `"UP"`).
+
+```toml
+[[sources]]
+type = "http"
+name = "api_health"
+url = "http://127.0.0.1:8080/health"
+method = "GET"
+interval_secs = 10
+timeout_secs = 5
+expected_status = [200]
+expected_body = "UP"
+expected_body_case_insensitive = false
+max_body_bytes = 4096
+emit_mode = "always"
+
+[[rules]]
+name = "api_health_watchdog"
+sources = ["api_health"]
+streams = ["http"]
+fields = { healthy = "true" }
+silence_timeout_secs = 30
+silence_max_missed_lines = 3
+silence_active_hours = "08:00-22:00"
+silence_repeat_secs = 300
+silence_notify_recovered = true
+silence_destinations = ["telegram_ops"]
+
+[[rules]]
+name = "api_health_failures"
+sources = ["api_health"]
+streams = ["http"]
+fields = { healthy = "false" }
+destinations = ["error_file"]
+```
+
+Each emitted event is a JSON line on `streams = ["http"]` with fields `url`,
+`method`, `healthy`, `status` (`0` on connection/timeout error), `latency_ms`,
+`error`, and `body`.
+
+- `expected_status`: defaults to any `2xx` (`200..=299`) when omitted.
+- `expected_body`: optional substring required in the response body (case-insensitive when `expected_body_case_insensitive = true`).
+- `emit_mode`: `"always"` (default, works with both `silence_timeout_secs` and `silence_max_missed_lines`), `"unhealthy"`, or `"on_change"`.
+- `interval_ms` / `timeout_ms` can be used instead of `interval_secs` / `timeout_secs` for sub-second polling or timeouts.

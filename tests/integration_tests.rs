@@ -15,6 +15,7 @@ use log_monitor::event::StreamKind;
 use log_monitor::pipeline::Pipeline;
 use log_monitor::reader::exec_reader::{run_exec_reader, ExecOptions};
 use log_monitor::reader::file_reader::run_file_reader;
+use log_monitor::reader::http_reader::run_http_reader;
 
 /// Minimal local HTTP mock server capturing POST request bodies on a background thread.
 fn start_mock_http_server(
@@ -602,4 +603,205 @@ silence_timeout_secs = 1"#,
     wait_for(&log, "NEW/new");
     assert!(!fs::read_to_string(&log).unwrap().contains("OLD-after-reload"));
     wait_for(&log, "Watchdog silence alert: rule 'new'");
+}
+
+#[test]
+fn http_source_triggers_silence_alert_when_unhealthy_or_down_and_recovers() {
+    use std::sync::atomic::AtomicU8;
+
+    let dir = tempdir().unwrap();
+    let alerts_log = dir.path().join("alerts.log");
+    let unhealthy_log = dir.path().join("unhealthy.log");
+
+    // Mode: 0 = 200 UP, 1 = 200 DOWN (alive but unhealthy), 2 = shutdown server (dead)
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let server_handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let current_mode = mode_srv.load(Ordering::Relaxed);
+            if current_mode == 2 {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf);
+                    let body = if current_mode == 0 {
+                        r#"{"status":"UP"}"#
+                    } else {
+                        r#"{"status":"DOWN"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let toml = format!(
+        r#"
+[general]
+watchdog_tick_ms = 50
+
+[[sources]]
+type = "http"
+name = "api_health"
+url = "http://{addr}/health"
+method = "GET"
+interval_ms = 50
+timeout_ms = 500
+expected_status = [200]
+expected_body = "UP"
+emit_mode = "always"
+
+[destinations.alerts]
+type = "file"
+path = "{alerts}"
+flush_interval_ms = 25
+
+[destinations.unhealthy_log]
+type = "file"
+path = "{unhealthy}"
+flush_interval_ms = 25
+template = "status={{status}} error={{error}} body={{body}}"
+
+[[rules]]
+name = "api_health_watchdog"
+sources = ["api_health"]
+streams = ["http"]
+fields = {{ healthy = "true" }}
+silence_max_missed_lines = 2
+silence_notify_recovered = true
+silence_destinations = ["alerts"]
+
+[[rules]]
+name = "api_health_failures"
+sources = ["api_health"]
+streams = ["http"]
+fields = {{ healthy = "false" }}
+destinations = ["unhealthy_log"]
+"#,
+        alerts = alerts_log.display(),
+        unhealthy = unhealthy_log.display(),
+    );
+
+    let cfg = MonitorConfig::from_toml_str(&toml).unwrap();
+    let http_cfg = match cfg.sources[0].clone() {
+        log_monitor::config::SourceConfig::Http(c) => c,
+        _ => panic!("expected http source"),
+    };
+    let pipeline = Pipeline::start(&cfg).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = Arc::clone(&stop);
+    let ingest = pipeline.ingest_sender();
+
+    let reader_handle = thread::spawn(move || {
+        run_http_reader(http_cfg, ingest, stop_reader).unwrap();
+    });
+
+    let wait_for = |path: &Path, predicate: &dyn Fn(&str) -> bool, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let text = fs::read_to_string(path).unwrap_or_default();
+            if predicate(&text) {
+                return text;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {label}; file content: {text:?}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+
+    // 1. Healthy phase: wait a few polls and verify no silence alert fires.
+    thread::sleep(Duration::from_millis(200));
+    let initial_alerts = fs::read_to_string(&alerts_log).unwrap_or_default();
+    assert!(
+        initial_alerts.is_empty(),
+        "unexpected alerts while healthy: {initial_alerts:?}"
+    );
+
+    // 2. Alive but not returning UP -> silence alert fires + unhealthy details recorded.
+    mode.store(1, Ordering::Relaxed);
+    wait_for(
+        &alerts_log,
+        &|t| t.contains("Watchdog silence alert: rule 'api_health_watchdog'"),
+        "silence alert when body is DOWN",
+    );
+    wait_for(
+        &unhealthy_log,
+        &|t| t.contains("status=200 error=response body did not match expected_body"),
+        "unhealthy log detail for missing UP",
+    );
+
+    // 3. Back to UP -> watchdog recovered alert fires.
+    mode.store(0, Ordering::Relaxed);
+    wait_for(
+        &alerts_log,
+        &|t| t.contains("Watchdog recovered: rule 'api_health_watchdog'"),
+        "recovered alert",
+    );
+
+    // 4. App dies (listener closed) -> second silence alert fires + status=0 logged.
+    mode.store(2, Ordering::Relaxed);
+    server_handle.join().unwrap();
+    wait_for(
+        &alerts_log,
+        &|t| t.matches("Watchdog silence alert: rule 'api_health_watchdog'").count() >= 2,
+        "second silence alert when app is down",
+    );
+    wait_for(
+        &unhealthy_log,
+        &|t| t.contains("status=0 "),
+        "unhealthy log detail for dead endpoint",
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    reader_handle.join().unwrap();
+    pipeline.shutdown();
+}
+
+#[test]
+fn http_source_config_validation_rejects_invalid_settings() {
+    let base = r#"
+[destinations.out]
+type = "file"
+path = "/tmp/out.log"
+
+[[rules]]
+name = "all"
+match_all = true
+destinations = ["out"]
+"#;
+
+    let bad_url = format!(
+        "{base}\n[[sources]]\ntype = \"http\"\nname = \"api\"\nurl = \"ftp://127.0.0.1/health\"\n"
+    );
+    assert!(MonitorConfig::from_toml_str(&bad_url).is_err());
+
+    let bad_status = format!(
+        "{base}\n[[sources]]\ntype = \"http\"\nname = \"api\"\nurl = \"http://127.0.0.1/health\"\nexpected_status = [999]\n"
+    );
+    assert!(MonitorConfig::from_toml_str(&bad_status).is_err());
+
+    let bad_method = format!(
+        "{base}\n[[sources]]\ntype = \"http\"\nname = \"api\"\nurl = \"http://127.0.0.1/health\"\nmethod = \"DELETE\"\n"
+    );
+    assert!(MonitorConfig::from_toml_str(&bad_method).is_err());
 }

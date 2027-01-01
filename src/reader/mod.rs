@@ -1,6 +1,7 @@
 pub mod docker_reader;
 pub mod exec_reader;
 pub mod file_reader;
+pub mod http_reader;
 pub mod journald_reader;
 pub mod socket_reader;
 pub mod stdin_reader;

@@ -15,6 +15,7 @@ pub enum StreamKind {
     Journald,
     File,
     Socket,
+    Http,
     System,
 }
 
@@ -27,6 +28,7 @@ impl StreamKind {
             StreamKind::Journald => "journald",
             StreamKind::File => "file",
             StreamKind::Socket => "socket",
+            StreamKind::Http => "http",
             StreamKind::System => "system",
         }
     }

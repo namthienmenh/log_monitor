@@ -15,6 +15,7 @@ use log_monitor::pipeline::Pipeline;
 use log_monitor::reader::docker_reader::run_docker_reader;
 use log_monitor::reader::exec_reader::{run_exec_reader, ExecOptions};
 use log_monitor::reader::file_reader::run_file_reader;
+use log_monitor::reader::http_reader::run_http_reader;
 use log_monitor::reader::journald_reader::run_journald_reader;
 use log_monitor::reader::socket_reader::SocketReader;
 use log_monitor::reader::stdin_reader::run_stdin_reader;
@@ -62,7 +63,7 @@ enum Commands {
         #[arg(long)]
         passthrough: bool,
     },
-    /// Run in daemon mode monitoring all `[[sources]]` (exec, file, journald, socket, docker).
+    /// Run in daemon mode monitoring all `[[sources]]` (exec, file, journald, socket, docker, http).
     Watch {
         /// Path to TOML configuration file.
         #[arg(short, long)]
@@ -262,6 +263,11 @@ fn main() -> ExitCode {
                         SourceConfig::Docker(docker) => {
                             if let Err(err) = run_docker_reader(docker, ingest, stop) {
                                 eprintln!("[logmon] docker source '{name}' stopped with error: {err}");
+                            }
+                        }
+                        SourceConfig::Http(http) => {
+                            if let Err(err) = run_http_reader(http, ingest, stop) {
+                                eprintln!("[logmon] http source '{name}' stopped with error: {err}");
                             }
                         }
                         SourceConfig::Exec {

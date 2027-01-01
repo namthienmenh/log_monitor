@@ -3,6 +3,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::Deserialize;
@@ -102,6 +103,7 @@ pub enum SourceConfig {
     },
     Socket(SocketSourceConfig),
     Docker(DockerSourceConfig),
+    Http(HttpSourceConfig),
 }
 
 impl SourceConfig {
@@ -112,8 +114,102 @@ impl SourceConfig {
             | SourceConfig::Journald { name, .. } => name,
             SourceConfig::Socket(socket) => &socket.name,
             SourceConfig::Docker(docker) => &docker.name,
+            SourceConfig::Http(http) => &http.name,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub enum HttpMethod {
+    #[default]
+    Get,
+    Head,
+    Post,
+}
+
+impl HttpMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Head => "HEAD",
+            HttpMethod::Post => "POST",
+        }
+    }
+}
+
+impl TryFrom<String> for HttpMethod {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "GET" => Ok(HttpMethod::Get),
+            "HEAD" => Ok(HttpMethod::Head),
+            "POST" => Ok(HttpMethod::Post),
+            other => Err(format!(
+                "unsupported http method '{other}' (expected GET, HEAD, or POST)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpEmitMode {
+    #[default]
+    Always,
+    Unhealthy,
+    OnChange,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct HttpSourceConfig {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub method: HttpMethod,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<NonZeroU64>,
+    #[serde(default)]
+    pub interval_ms: Option<NonZeroU64>,
+    #[serde(default)]
+    pub timeout_secs: Option<NonZeroU64>,
+    #[serde(default)]
+    pub timeout_ms: Option<NonZeroU64>,
+    #[serde(default)]
+    pub expected_status: Vec<u16>,
+    #[serde(default)]
+    pub expected_body: Option<String>,
+    #[serde(default)]
+    pub expected_body_case_insensitive: bool,
+    #[serde(default = "default_http_max_body_bytes")]
+    pub max_body_bytes: NonZeroUsize,
+    #[serde(default)]
+    pub emit_mode: HttpEmitMode,
+}
+
+impl HttpSourceConfig {
+    pub fn effective_interval(&self) -> Duration {
+        if let Some(ms) = self.interval_ms {
+            return Duration::from_millis(ms.get());
+        }
+        Duration::from_secs(self.interval_secs.map_or(10, NonZeroU64::get))
+    }
+
+    pub fn effective_timeout(&self) -> Duration {
+        if let Some(ms) = self.timeout_ms {
+            return Duration::from_millis(ms.get());
+        }
+        Duration::from_secs(self.timeout_secs.map_or(5, NonZeroU64::get))
+    }
+}
+
+fn default_http_max_body_bytes() -> NonZeroUsize {
+    NonZeroUsize::new(4 * 1024).unwrap()
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -341,6 +437,7 @@ pub enum StreamFilter {
     Journald,
     File,
     Socket,
+    Http,
     All,
 }
 
@@ -354,6 +451,7 @@ impl StreamFilter {
             StreamFilter::Journald => stream == StreamKind::Journald,
             StreamFilter::File => stream == StreamKind::File,
             StreamFilter::Socket => stream == StreamKind::Socket,
+            StreamFilter::Http => stream == StreamKind::Http,
         }
     }
 }
@@ -660,6 +758,36 @@ impl MonitorConfig {
                     return Err(ConfigError::Validation(format!(
                         "docker source '{}' has an empty container selector or label",
                         docker.name
+                    )));
+                }
+            }
+            if let SourceConfig::Http(http) = source {
+                if http.name.trim().is_empty() {
+                    return Err(ConfigError::Validation(
+                        "http source name cannot be empty".into(),
+                    ));
+                }
+                let url = http.url.trim();
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(ConfigError::Validation(format!(
+                        "http source '{}' url must start with http:// or https://",
+                        http.name
+                    )));
+                }
+                if http
+                    .expected_status
+                    .iter()
+                    .any(|&code| !(100..=599).contains(&code))
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "http source '{}' expected_status codes must be between 100 and 599",
+                        http.name
+                    )));
+                }
+                if http.headers.keys().any(|k| k.trim().is_empty()) {
+                    return Err(ConfigError::Validation(format!(
+                        "http source '{}' contains an empty header name",
+                        http.name
                     )));
                 }
             }
