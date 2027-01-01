@@ -1,3 +1,4 @@
+pub mod docker_reader;
 pub mod exec_reader;
 pub mod file_reader;
 pub mod journald_reader;
@@ -7,10 +8,11 @@ pub mod stdin_reader;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use crossbeam_channel::Sender;
 
-use crate::event::{LogEvent, StreamKind};
+use crate::event::{DockerContainer, LogEvent, StreamKind};
 
 /// Non-blocking handle used by all readers to push raw log lines into the Ingest Queue.
 /// Never blocks the producer application: if full, drops the line and increments `dropped_count`.
@@ -32,7 +34,30 @@ impl IngestSender {
 
     #[inline]
     pub fn push_line(&self, source: &Arc<str>, stream: StreamKind, line: String) -> bool {
-        let event = LogEvent::new_log(Arc::clone(source), stream, line, self.strip_ansi);
+        self.push_event(LogEvent::new_log(
+            Arc::clone(source),
+            stream,
+            line,
+            self.strip_ansi,
+        ))
+    }
+
+    pub(crate) fn push_docker_line(
+        &self,
+        source: &Arc<str>,
+        stream: StreamKind,
+        line: String,
+        timestamp: SystemTime,
+        container: &Arc<DockerContainer>,
+    ) {
+        let mut event = LogEvent::new_log(Arc::clone(source), stream, line, self.strip_ansi);
+        event.timestamp = timestamp;
+        event.docker_container = Some(Arc::clone(container));
+        self.push_event(event);
+    }
+
+    #[inline]
+    fn push_event(&self, event: LogEvent) -> bool {
         if let Ok(sender) = self.sender.try_read() {
             if let Some(sender) = sender.as_ref() {
                 if sender.try_send(event).is_ok() {

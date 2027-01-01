@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::config::TelegramDestinationConfig;
-use crate::destination::spam_guard::{build_dedupe_key, SpamDecision, SpamGuard};
+use crate::destination::spam_guard::{event_dedupe_key, SpamDecision, SpamGuard};
 use crate::destination::{resolve_secret, scrub_secret_in_text, LogDestination};
 use crate::event::{DestinationEnvelope, EventKind};
 use crate::json_extract::FieldSchema;
@@ -72,7 +72,7 @@ impl TelegramDestination {
         } else {
             let header = format!(
                 "[{} | {}]",
-                envelope.event.source,
+                envelope.event.source_label(),
                 envelope.matched_rule.as_deref().unwrap_or("alert")
             );
             let body = truncate_chars(envelope.event.match_text(), TELEGRAM_MAX_CHARS - 200);
@@ -177,10 +177,7 @@ impl LogDestination for TelegramDestination {
 
     fn handle(&mut self, envelope: DestinationEnvelope) {
         let bypass = matches!(envelope.event.kind, EventKind::Alert { .. });
-        let key = build_dedupe_key(
-            envelope.matched_rule.as_deref(),
-            envelope.event.match_text(),
-        );
+        let key = event_dedupe_key(&envelope);
 
         match self.spam_guard.check(&key, bypass) {
             SpamDecision::Suppress => {}

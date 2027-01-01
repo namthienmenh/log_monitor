@@ -1,11 +1,11 @@
 # logmon (`log_monitor`)
 
-High-speed, non-blocking Rust log monitor for applications running outside Docker (`systemd`, `pm2`, `tmux`, or standalone CLI processes).
+High-speed, non-blocking Rust log monitor for Docker containers and applications running through `systemd`, `pm2`, `tmux`, or standalone CLI processes.
 
 ## Architecture
 
 ```text
-Reader(s): exec (pipe/PTY) | stdin | file (inotify) | journald | socket (TCP/UDP)
+Reader(s): exec (pipe/PTY) | stdin | file (inotify) | journald | socket (TCP/UDP) | Docker
     │  try_send (non-blocking, drops + counts if full so the app never blocks)
     ▼
 Ingest Queue (bounded MPMC channel)
@@ -40,7 +40,7 @@ cargo build --release
 # Pipe mode
 ./my-app 2>&1 | ./target/release/logmon pipe -c app.toml --source my-app --passthrough
 
-# Daemon mode watching multiple systemd / pm2 file / exec sources
+# Daemon mode watching the configured sources
 ./target/release/logmon watch -c examples/config.example.toml
 ```
 
@@ -63,6 +63,56 @@ default is `1`, which preserves ingest order for log lines. With multiple
 workers, lines can reach a destination out of order, even from the same source.
 Each destination has its own bounded queue. If one fills up, that destination
 drops and counts its events while dispatch to other destinations continues.
+
+## Docker container logs
+
+Add a Docker source to your `watch` configuration. This example routes matching
+logs from the `api` and `worker` containers to a file.
+
+```toml
+[[sources]]
+type = "docker"
+name = "docker_apps"
+containers = ["api", "worker"]
+# label = "com.docker.compose.project=myapp"
+# discovery_interval_ms = 2000
+# from_beginning = false
+
+[destinations.docker_errors]
+type = "file"
+path = "logs/docker-errors.log"
+template = "[{timestamp}] {docker_container}/{stream} {raw}"
+
+[[rules]]
+name = "docker_errors"
+sources = ["docker_apps"]
+pattern = "ERROR|Exception|FATAL"
+destinations = ["docker_errors"]
+```
+
+- Leave out `containers` to discover all running containers. The list accepts
+  exact names and ID prefixes. The optional `label` accepts `key` or `key=value`
+  and narrows discovery further.
+- Give the account running `logmon` access to the Docker Engine API. The reader
+  uses `DOCKER_HOST`, the Docker context, or the platform's default socket.
+  Unix sockets, Windows named pipes, and HTTP(S) endpoints are supported.
+  The container's logging driver must support reading logs from Docker.
+  [Docker logs reference](https://docs.docker.com/reference/cli/docker/container/logs/)
+- Logs stream live once attached. Discovery runs every two seconds by default,
+  so a container that starts and stops between scans can be missed. The reader
+  reattaches after container restarts and retries when the daemon is unavailable.
+  It keeps its resume position in memory while `logmon` runs.
+- By default, collection starts at source startup time. Set
+  `from_beginning = true` to include retained history on the first attachment
+  to each container. With a remote daemon, keep its clock synchronized with
+  the host running `logmon`.
+- Rules can filter with `streams = ["stdout"]` or `streams = ["stderr"]`.
+  Docker merges the streams into stdout for TTY containers. When Docker splits a
+  long line in a TTY stream, timestamp prefixes can appear within `{raw}`.
+  The template's `{timestamp}` uses the Docker log timestamp.
+  Templates and generic webhooks can use `docker_container` and `docker_container_id`.
+  A rule scoped to this source watches the selected containers as a group.
+  Use one source and rule per container for independent silence alerts.
 
 ## Log4j2 SocketAppender
 

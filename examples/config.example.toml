@@ -23,6 +23,14 @@ name = "api_pm2"
 path = "/home/ubuntu/.pm2/logs/api-out.log"
 from_beginning = false
 
+# [[sources]]
+# type = "docker"
+# name = "docker_apps"
+# containers = ["api", "worker"] # Omit to follow all running containers.
+# label = "com.docker.compose.project=myapp" # Optional Docker label filter.
+# discovery_interval_ms = 2000
+# from_beginning = false
+
 # ==============================================================================
 # Destinations (each runs on its own thread with a bounded queue)
 # ==============================================================================

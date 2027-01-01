@@ -8,6 +8,8 @@ enum BuiltinField {
     Raw,
     Clean,
     Source,
+    DockerContainer,
+    DockerContainerId,
     Stream,
     Timestamp,
     Rule,
@@ -132,6 +134,16 @@ impl CompiledTemplate {
                         BuiltinField::Raw => envelope.event.raw_line.as_ref(),
                         BuiltinField::Clean => envelope.event.match_text(),
                         BuiltinField::Source => envelope.event.source.as_ref(),
+                        BuiltinField::DockerContainer => envelope
+                            .event
+                            .docker_container
+                            .as_ref()
+                            .map_or("", |container| container.name.as_str()),
+                        BuiltinField::DockerContainerId => envelope
+                            .event
+                            .docker_container
+                            .as_ref()
+                            .map_or("", |container| container.id.as_str()),
                         BuiltinField::Stream => envelope.event.stream.as_str(),
                         BuiltinField::Timestamp => {
                             val = envelope.event.timestamp_rfc3339();
@@ -248,6 +260,8 @@ fn parse_builtin(name: &str) -> Option<BuiltinField> {
         "raw" => Some(BuiltinField::Raw),
         "clean" => Some(BuiltinField::Clean),
         "source" => Some(BuiltinField::Source),
+        "docker_container" => Some(BuiltinField::DockerContainer),
+        "docker_container_id" => Some(BuiltinField::DockerContainerId),
         "stream" => Some(BuiltinField::Stream),
         "timestamp" => Some(BuiltinField::Timestamp),
         "rule" => Some(BuiltinField::Rule),

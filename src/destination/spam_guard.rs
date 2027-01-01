@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::config::SpamGuardConfig;
+use crate::event::DestinationEnvelope;
 
 #[derive(Debug)]
 struct KeyState {
@@ -110,6 +111,14 @@ impl SpamGuard {
 pub fn build_dedupe_key(rule_name: Option<&str>, text: &str) -> String {
     let prefix: String = text.chars().take(80).collect();
     format!("{}::{}", rule_name.unwrap_or("default"), prefix)
+}
+
+pub(crate) fn event_dedupe_key(envelope: &DestinationEnvelope) -> String {
+    let key = build_dedupe_key(envelope.matched_rule.as_deref(), envelope.event.match_text());
+    match &envelope.event.docker_container {
+        Some(container) => format!("{}::{key}", container.id),
+        None => key,
+    }
 }
 
 #[cfg(test)]

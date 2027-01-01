@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -100,6 +100,7 @@ pub enum SourceConfig {
         cursor_file: Option<PathBuf>,
     },
     Socket(SocketSourceConfig),
+    Docker(DockerSourceConfig),
 }
 
 impl SourceConfig {
@@ -109,8 +110,26 @@ impl SourceConfig {
             | SourceConfig::File { name, .. }
             | SourceConfig::Journald { name, .. } => name,
             SourceConfig::Socket(socket) => &socket.name,
+            SourceConfig::Docker(docker) => &docker.name,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DockerSourceConfig {
+    pub name: String,
+    #[serde(default)]
+    pub containers: Vec<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub from_beginning: bool,
+    #[serde(default = "default_docker_discovery_interval_ms")]
+    pub discovery_interval_ms: NonZeroU64,
+}
+
+fn default_docker_discovery_interval_ms() -> NonZeroU64 {
+    NonZeroU64::new(2_000).unwrap()
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -527,6 +546,19 @@ impl MonitorConfig {
                     "duplicate source name '{}'",
                     source.name()
                 )));
+            }
+            if let SourceConfig::Docker(docker) = source {
+                if docker.containers.iter().any(|value| value.trim().is_empty())
+                    || docker
+                        .label
+                        .as_ref()
+                        .is_some_and(|label| label.trim().is_empty())
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "docker source '{}' has an empty container selector or label",
+                        docker.name
+                    )));
+                }
             }
         }
 

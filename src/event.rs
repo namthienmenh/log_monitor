@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -69,9 +70,23 @@ pub struct LogEvent {
     pub clean_line: Option<String>,
     pub fields: Option<Arc<ExtractedFields>>,
     pub kind: EventKind,
+    pub docker_container: Option<Arc<DockerContainer>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockerContainer {
+    pub id: String,
+    pub name: String,
 }
 
 impl LogEvent {
+    pub(crate) fn source_label(&self) -> Cow<'_, str> {
+        match &self.docker_container {
+            Some(container) => Cow::Owned(format!("{}/{}", self.source, container.name)),
+            None => Cow::Borrowed(&self.source),
+        }
+    }
+
     /// Create a regular log event. Computes `clean_line` only if ANSI escape bytes are present.
     pub fn new_log(
         source: Arc<str>,
@@ -92,6 +107,7 @@ impl LogEvent {
             clean_line,
             fields: None,
             kind: EventKind::Log,
+            docker_container: None,
         }
     }
 
@@ -113,6 +129,7 @@ impl LogEvent {
                 rule_name,
                 alert_kind,
             },
+            docker_container: None,
         }
     }
 

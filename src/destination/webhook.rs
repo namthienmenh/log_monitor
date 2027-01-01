@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::config::{WebhookDestinationConfig, WebhookProvider};
-use crate::destination::spam_guard::{build_dedupe_key, SpamDecision, SpamGuard};
+use crate::destination::spam_guard::{event_dedupe_key, SpamDecision, SpamGuard};
 use crate::destination::{resolve_secret, scrub_secret_in_text, LogDestination};
 use crate::event::{DestinationEnvelope, EventKind};
 use crate::json_extract::FieldSchema;
@@ -67,7 +67,7 @@ impl WebhookDestination {
         } else {
             format!(
                 "[{} | {}] {}",
-                envelope.event.source,
+                envelope.event.source_label(),
                 envelope.matched_rule.as_deref().unwrap_or("alert"),
                 envelope.event.match_text()
             )
@@ -84,7 +84,7 @@ impl WebhookDestination {
                     EventKind::Alert { alert_kind, .. } => Some(alert_kind.as_str()),
                     EventKind::Log => None,
                 };
-                json!({
+                let mut payload = json!({
                     "source": envelope.event.source.as_ref(),
                     "stream": envelope.event.stream.as_str(),
                     "rule": envelope.matched_rule.as_deref(),
@@ -93,7 +93,12 @@ impl WebhookDestination {
                     "suppressed_prior": suppressed_prior,
                     "text": text,
                     "raw": envelope.event.raw_line.as_str(),
-                })
+                });
+                if let Some(container) = &envelope.event.docker_container {
+                    payload["docker_container"] = json!(&container.name);
+                    payload["docker_container_id"] = json!(&container.id);
+                }
+                payload
             }
         }
     }
@@ -149,10 +154,7 @@ impl LogDestination for WebhookDestination {
 
     fn handle(&mut self, envelope: DestinationEnvelope) {
         let bypass = matches!(envelope.event.kind, EventKind::Alert { .. });
-        let key = build_dedupe_key(
-            envelope.matched_rule.as_deref(),
-            envelope.event.match_text(),
-        );
+        let key = event_dedupe_key(&envelope);
 
         match self.spam_guard.check(&key, bypass) {
             SpamDecision::Suppress => {}
