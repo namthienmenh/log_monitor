@@ -214,7 +214,7 @@ Synthetic watchdog alerts (`silence_timeout`, `silence_recovered`) automatically
 
 ### 3.5 `rate_limit` Sub-Table (Telegram Only)
 
-Enforces Telegram Bot API rate limits across all Telegram destinations in the pipeline sharing the same `bot_token` or `(bot_token, chat_id)`, and coordinates HTTP `429` `retry_after` pauses across all destinations sharing that `bot_token`.
+Enforces Telegram Bot API rate limits across all Telegram destinations in the pipeline sharing the same `bot_token` or `(bot_token, chat_id)`, and coordinates HTTP `429` `retry_after` pauses across all destinations sharing that `bot_token`. When rate-limited, messages targeting the same `(bot_token, chat_id)` are buffered, grouped by rule, and coalesced into a single Telegram message (up to 3900 chars) once the next slot opens instead of dropping or blocking the pipeline.
 
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
@@ -222,6 +222,7 @@ Enforces Telegram Bot API rate limits across all Telegram destinations in the pi
 | `global_per_sec` | integer (`> 0`) | `30` | Max messages per second per `bot_token` across all chats. |
 | `per_chat_per_sec` | integer (`> 0`) | `1` | Max messages per second per `(bot_token, chat_id)`. |
 | `per_group_per_min` | integer (`> 0`) | `20` | Max messages per minute per `(bot_token, chat_id)` for groups, supergroups, and channels (`chat_id` starting with `-` or `@`). |
+| `max_pending_messages` | integer (`> 0`) | `1000` | Max buffered messages per `(bot_token, chat_id)` while rate-limited; overflow is summarized as `(... and N more events)`. |
 
 ---
 

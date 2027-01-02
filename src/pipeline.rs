@@ -112,7 +112,7 @@ impl Pipeline {
                         Arc::clone(&schema),
                         Arc::clone(&telegram_rate_limiter),
                     )),
-                    Duration::from_millis(500),
+                    Duration::from_millis(100),
                 ),
                 DestinationConfig::Webhook(wh_cfg) => (
                     Box::new(WebhookDestination::new(

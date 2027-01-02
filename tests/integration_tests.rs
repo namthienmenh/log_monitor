@@ -1062,26 +1062,60 @@ per_group_per_min = 0
 }
 
 #[test]
-fn telegram_rate_limit_paces_shared_bot_and_respects_429_retry_after() {
+fn telegram_rate_limit_coalesces_per_chat_grouped_by_rule_and_respects_429() {
     // Mock server that returns HTTP 429 (retry_after = 1) on the 1st request, then 200 OK
-    // for the next 2 requests, recording arrival timestamps.
+    // for subsequent requests, capturing timestamps and JSON bodies.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
 
-    let timestamps: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
-    let ts_clone = Arc::clone(&timestamps);
+    let captured: Arc<Mutex<Vec<(Instant, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
     let srv = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut count = 0usize;
-        while Instant::now() < deadline && count < 3 {
+        while Instant::now() < deadline && count < 2 {
             match listener.accept() {
                 Ok((mut stream, _)) => {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let mut buf = vec![0u8; 8 * 1024];
-                    let _ = stream.read(&mut buf);
-                    ts_clone.lock().unwrap().push(Instant::now());
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let mut total = 0;
+                    loop {
+                        match stream.read(&mut buf[total..]) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                total += n;
+                                if let Some(pos) =
+                                    buf[..total].windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let header = String::from_utf8_lossy(&buf[..pos]);
+                                    let cl = header
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    if total >= pos + 4 + cl {
+                                        let body =
+                                            String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]);
+                                        if let Ok(json) =
+                                            serde_json::from_str::<serde_json::Value>(&body)
+                                        {
+                                            cap_clone.lock().unwrap().push((Instant::now(), json));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
                     count += 1;
                     let response = if count == 1 {
                         let body = r#"{"ok":false,"error_code":429,"parameters":{"retry_after":1}}"#;
@@ -1117,6 +1151,7 @@ chat_id = "-100999"
 api_base_url = "http://{addr}"
 timeout_secs = 2
 max_retries = 2
+template = "A: {{clean}}"
 [destinations.tg_a.spam_guard]
 cooldown_secs = 0
 
@@ -1127,13 +1162,19 @@ chat_id = "-100999"
 api_base_url = "http://{addr}"
 timeout_secs = 2
 max_retries = 2
+template = "B: {{clean}}"
 [destinations.tg_b.spam_guard]
 cooldown_secs = 0
 
 [[rules]]
-name = "fanout"
-match_all = true
-destinations = ["tg_a", "tg_b"]
+name = "rule_a"
+pattern = "alpha"
+destinations = ["tg_a"]
+
+[[rules]]
+name = "rule_b"
+pattern = "beta"
+destinations = ["tg_b"]
 "#
     );
 
@@ -1142,22 +1183,26 @@ destinations = ["tg_a", "tg_b"]
     let ingest = pipeline.ingest_sender();
     let src = Arc::<str>::from("app");
 
-    ingest.push_line(&src, StreamKind::Stdout, "alert event".to_string());
+    // First message triggers 429 (retry_after = 1s); subsequent messages arrive while paused
+    // and must be coalesced into 1 merged Telegram message for chat_id "-100999".
+    ingest.push_line(&src, StreamKind::Stdout, "alpha-1".to_string());
+    thread::sleep(Duration::from_millis(80));
+    ingest.push_line(&src, StreamKind::Stdout, "beta-1".to_string());
+    ingest.push_line(&src, StreamKind::Stdout, "alpha-2".to_string());
+
     pipeline.shutdown();
     srv.join().unwrap();
 
-    let times = timestamps.lock().unwrap();
-    assert_eq!(times.len(), 3, "expected 1st 429 + retry + sibling send");
-    // 2nd request must be at least ~1s after 1st (429 retry_after = 1s & per_chat_per_sec = 1).
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 2, "expected 1st 429 + 1 merged retry batch");
     assert!(
-        times[1].duration_since(times[0]) >= Duration::from_millis(900),
+        reqs[1].0.duration_since(reqs[0].0) >= Duration::from_millis(900),
         "expected >=900ms after 429 retry_after, got {:?}",
-        times[1].duration_since(times[0])
+        reqs[1].0.duration_since(reqs[0].0)
     );
-    // 3rd request (shared same bot_token + chat_id) must be spaced >= ~1s after 2nd.
-    assert!(
-        times[2].duration_since(times[1]) >= Duration::from_millis(900),
-        "expected >=900ms between shared-chat sends, got {:?}",
-        times[2].duration_since(times[1])
-    );
+    let merged_text = reqs[1].1["text"].as_str().unwrap();
+    assert!(merged_text.contains("A: alpha-1"), "got: {merged_text}");
+    assert!(merged_text.contains("B: beta-1"), "got: {merged_text}");
+    assert!(merged_text.contains("A: alpha-2"), "got: {merged_text}");
+    assert!(merged_text.contains("\n---\n"), "got: {merged_text}");
 }

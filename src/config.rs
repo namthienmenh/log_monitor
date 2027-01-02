@@ -389,6 +389,8 @@ pub struct TelegramRateLimitConfig {
     pub per_chat_per_sec: u32,
     #[serde(default = "default_telegram_per_group_per_min")]
     pub per_group_per_min: u32,
+    #[serde(default = "default_telegram_max_pending_messages")]
+    pub max_pending_messages: usize,
 }
 
 impl Default for TelegramRateLimitConfig {
@@ -398,6 +400,7 @@ impl Default for TelegramRateLimitConfig {
             global_per_sec: default_telegram_global_per_sec(),
             per_chat_per_sec: default_telegram_per_chat_per_sec(),
             per_group_per_min: default_telegram_per_group_per_min(),
+            max_pending_messages: default_telegram_max_pending_messages(),
         }
     }
 }
@@ -711,7 +714,8 @@ impl MonitorConfig {
                     if tg.rate_limit.enabled
                         && (tg.rate_limit.global_per_sec == 0
                             || tg.rate_limit.per_chat_per_sec == 0
-                            || tg.rate_limit.per_group_per_min == 0)
+                            || tg.rate_limit.per_group_per_min == 0
+                            || tg.rate_limit.max_pending_messages == 0)
                     {
                         return Err(ConfigError::Validation(format!(
                             "telegram destination '{dest_name}' rate_limit values must be > 0 when enabled"
@@ -921,6 +925,9 @@ fn default_telegram_per_chat_per_sec() -> u32 {
 }
 fn default_telegram_per_group_per_min() -> u32 {
     20
+}
+fn default_telegram_max_pending_messages() -> usize {
+    1_000
 }
 fn default_http_timeout_secs() -> u64 {
     10

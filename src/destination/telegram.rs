@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::config::{TelegramDestinationConfig, TelegramRateLimitConfig};
 use crate::destination::spam_guard::{event_dedupe_key, SpamDecision, SpamGuard};
-use crate::destination::telegram_rate_limiter::TelegramRateLimiter;
+use crate::destination::telegram_rate_limiter::{PendingTelegramBatch, TelegramRateLimiter};
 use crate::destination::{resolve_secret, scrub_secret_in_text, LogDestination};
 use crate::event::{DestinationEnvelope, EventKind};
 use crate::json_extract::FieldSchema;
@@ -110,23 +110,32 @@ impl TelegramDestination {
         text
     }
 
-    fn send_text(&self, text: &str) {
-        let Some(token) = resolve_secret(
+    fn resolve_token(&self) -> Option<String> {
+        resolve_secret(
             self.bot_token_env.as_deref(),
             self.bot_token_file.as_deref(),
             self.bot_token_inline.as_deref(),
-        ) else {
-            eprintln!(
-                "[logmon] telegram destination '{}' skipped: bot token not available",
-                self.name
-            );
-            return;
-        };
+        )
+    }
 
+    fn flush_ready(&self, token: &str) {
+        while let Some(batch) = self.rate_limiter.try_pop_ready_batch(
+            token,
+            &self.chat_id,
+            self.parse_mode.as_deref(),
+            &self.rate_limit,
+            TELEGRAM_MAX_CHARS,
+            self.max_retries,
+        ) {
+            self.send_batch(token, batch);
+        }
+    }
+
+    fn send_batch(&self, token: &str, batch: PendingTelegramBatch) {
         let url = format!("{}/bot{}/sendMessage", self.api_base_url, token);
         let mut payload = json!({
             "chat_id": self.chat_id,
-            "text": text,
+            "text": batch.text,
             "disable_web_page_preview": true,
         });
         if let Some(mode) = &self.parse_mode {
@@ -135,9 +144,7 @@ impl TelegramDestination {
             }
         }
 
-        for attempt in 0..=self.max_retries {
-            self.rate_limiter
-                .acquire(&token, &self.chat_id, &self.rate_limit);
+        for attempt in 0..=batch.retries_left {
             match self.agent.post(&url).send_json(payload.clone()) {
                 Ok(_) => return,
                 Err(ureq::Error::Status(429, resp)) => {
@@ -148,26 +155,28 @@ impl TelegramDestination {
                         .unwrap_or(2)
                         .clamp(1, 60);
                     let wait = Duration::from_secs(retry_after);
-                    self.rate_limiter.record_retry_after(&token, wait);
-                    if attempt < self.max_retries {
-                        if !self.rate_limit.enabled {
-                            thread::sleep(wait);
-                        }
-                        continue;
-                    }
-                    eprintln!(
-                        "[logmon] telegram destination '{}' rate-limited (429) after retries",
-                        self.name
+                    let requeued = self.rate_limiter.handle_429(
+                        token,
+                        &self.chat_id,
+                        self.parse_mode.as_deref(),
+                        batch,
+                        wait,
                     );
+                    if !requeued {
+                        eprintln!(
+                            "[logmon] telegram destination '{}' rate-limited (429) after retries",
+                            self.name
+                        );
+                    }
                     return;
                 }
-                Err(ureq::Error::Status(code, resp)) if code >= 500 && attempt < self.max_retries => {
+                Err(ureq::Error::Status(code, resp)) if code >= 500 && attempt < batch.retries_left => {
                     let _ = resp.into_string();
                     thread::sleep(Duration::from_millis(500 * (1 << attempt.min(4))));
                 }
                 Err(err) => {
-                    let safe_err = scrub_secret_in_text(&err.to_string(), &token);
-                    if attempt < self.max_retries && matches!(err, ureq::Error::Transport(_)) {
+                    let safe_err = scrub_secret_in_text(&err.to_string(), token);
+                    if attempt < batch.retries_left && matches!(err, ureq::Error::Transport(_)) {
                         thread::sleep(Duration::from_millis(500 * (1 << attempt.min(4))));
                         continue;
                     }
@@ -194,9 +203,51 @@ impl LogDestination for TelegramDestination {
         match self.spam_guard.check(&key, bypass) {
             SpamDecision::Suppress => {}
             SpamDecision::Send { suppressed_prior } => {
+                let Some(token) = self.resolve_token() else {
+                    eprintln!(
+                        "[logmon] telegram destination '{}' skipped: bot token not available",
+                        self.name
+                    );
+                    return;
+                };
+                let rule = envelope
+                    .matched_rule
+                    .as_deref()
+                    .unwrap_or("alert")
+                    .to_string();
                 let text = self.format_message(&envelope, suppressed_prior);
-                self.send_text(&text);
+                self.rate_limiter.enqueue(
+                    &token,
+                    &self.chat_id,
+                    self.parse_mode.as_deref(),
+                    &rule,
+                    text,
+                    self.rate_limit.max_pending_messages,
+                );
+                self.flush_ready(&token);
             }
+        }
+    }
+
+    fn on_idle(&mut self) {
+        if let Some(token) = self.resolve_token() {
+            self.flush_ready(&token);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let Some(token) = self.resolve_token() else {
+            return;
+        };
+        while let Some(batch) = self.rate_limiter.pop_batch_blocking(
+            &token,
+            &self.chat_id,
+            self.parse_mode.as_deref(),
+            &self.rate_limit,
+            TELEGRAM_MAX_CHARS,
+            self.max_retries,
+        ) {
+            self.send_batch(&token, batch);
         }
     }
 }
