@@ -53,6 +53,21 @@ pub struct GeneralConfig {
     pub drop_report_interval_secs: u64,
     #[serde(default)]
     pub drop_alert_destinations: Vec<String>,
+    #[serde(default = "default_source_alert_interval_secs")]
+    pub source_alert_interval_secs: u64,
+    #[serde(default)]
+    pub source_alert_interval_ms: Option<NonZeroU64>,
+    #[serde(default)]
+    pub source_alert_destinations: Vec<String>,
+}
+
+impl GeneralConfig {
+    pub fn effective_source_alert_interval(&self) -> Duration {
+        if let Some(ms) = self.source_alert_interval_ms {
+            return Duration::from_millis(ms.get());
+        }
+        Duration::from_secs(self.source_alert_interval_secs.max(1))
+    }
 }
 
 impl Default for GeneralConfig {
@@ -65,6 +80,9 @@ impl Default for GeneralConfig {
             watchdog_tick_ms: default_watchdog_tick_ms(),
             drop_report_interval_secs: default_drop_report_interval_secs(),
             drop_alert_destinations: Vec::new(),
+            source_alert_interval_secs: default_source_alert_interval_secs(),
+            source_alert_interval_ms: None,
+            source_alert_destinations: Vec::new(),
         }
     }
 }
@@ -685,6 +703,22 @@ impl MonitorConfig {
             }
         }
 
+        if self.general.source_alert_interval_secs == 0
+            && self.general.source_alert_interval_ms.is_none()
+        {
+            return Err(ConfigError::Validation(
+                "general.source_alert_interval_secs must be > 0".into(),
+            ));
+        }
+
+        for dest_name in &self.general.source_alert_destinations {
+            if !self.destinations.contains_key(dest_name) {
+                return Err(ConfigError::Validation(format!(
+                    "general.source_alert_destinations references unknown destination '{dest_name}'"
+                )));
+            }
+        }
+
         let mut rule_names = BTreeSet::new();
         for rule in &self.rules {
             if rule.name.trim().is_empty() {
@@ -817,6 +851,9 @@ fn default_watchdog_tick_ms() -> u64 {
 }
 fn default_drop_report_interval_secs() -> u64 {
     30
+}
+fn default_source_alert_interval_secs() -> u64 {
+    15
 }
 fn default_retention_days() -> u32 {
     90

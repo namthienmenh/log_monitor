@@ -45,6 +45,9 @@ logmon validate -c /path/to/app.toml # Always validate after editing
 | `watchdog_tick_ms` | integer | `500` | Silence watchdog evaluation interval in milliseconds. |
 | `drop_report_interval_secs` | integer | `30` | Interval for reporting dropped queue events. |
 | `drop_alert_destinations` | array of strings | `[]` | Destination names notified when events are dropped. Must exist in `[destinations.*]`. |
+| `source_alert_interval_secs` | integer (`> 0`) | `15` | Periodic interval (seconds) for `source_unavailable` alerts when a source endpoint/file/container/client is unavailable (overridden by `source_alert_interval_ms`). |
+| `source_alert_interval_ms` | integer (`> 0`) | omitted | Sub-second override in milliseconds for `source_alert_interval_secs`. |
+| `source_alert_destinations` | array of strings | `[]` | System alert destination names notified periodically (`alert_kind = "source_unavailable"`) when a source is unavailable. Must exist in `[destinations.*]`. |
 
 ---
 
@@ -87,7 +90,7 @@ Periodically sends an HTTP request and emits a normalized JSON event on `streams
 | Key | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `name` | string (required) | — | Source name. |
-| `path` | string (required) | — | File path to follow (handles rotation/recreation). |
+| `path` | string (required) | — | File path to follow (handles rotation/recreation; waits silently without error if file or parent directory does not exist yet). |
 | `from_beginning` | bool | `false` | `false` = seek to EOF on startup; `true` = read from byte 0. |
 
 Emits on `streams = ["file"]`.
@@ -249,7 +252,7 @@ Templates support `{field}`, `{field|fallback}`, and literal braces `{{` / `}}`.
 - `{stream}`: stream name (`stdout`, `stderr`, `combined`, `journald`, `file`, `socket`, `http`, `system`)
 - `{timestamp}`: local RFC3339 timestamp
 - `{rule}`: matched rule name
-- `{alert_kind}`: `log`, `silence_timeout`, `silence_recovered`, or `queue_dropped`
+- `{alert_kind}`: `log`, `silence_timeout`, `silence_recovered`, `queue_dropped`, or `source_unavailable`
 - `{docker_container}`, `{docker_container_id}`: Docker container metadata (empty for non-Docker sources)
 
 Any other `{name}` extracts that JSON key (supports dot paths like `{service.name}`). If a line is not JSON (such as a synthetic watchdog alert), templates referencing JSON fields fall back cleanly to `[{rule}] {clean}`.

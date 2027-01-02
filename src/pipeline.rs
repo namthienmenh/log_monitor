@@ -130,10 +130,18 @@ impl Pipeline {
         // All readers and matcher workers share a bounded MPMC ingest queue.
         let (ingest_tx, ingest_rx) = bounded::<LogEvent>(config.general.ingest_queue_size.max(64));
         let ingest_dropped = Arc::new(AtomicU64::new(0));
-        let ingest_sender = IngestSender::new(
+        let source_alert_handles: Vec<DestinationHandle> = config
+            .general
+            .source_alert_destinations
+            .iter()
+            .map(|name| dest_handles[dest_name_to_id[name]].clone())
+            .collect();
+        let ingest_sender = IngestSender::with_source_alerts(
             ingest_tx,
             Arc::clone(&ingest_dropped),
             config.general.strip_ansi,
+            source_alert_handles,
+            config.general.effective_source_alert_interval(),
         );
 
         let matcher_dests = Arc::new(dest_handles.clone());

@@ -17,8 +17,9 @@ use log_monitor::reader::exec_reader::{run_exec_reader, ExecOptions};
 use log_monitor::reader::file_reader::run_file_reader;
 use log_monitor::reader::http_reader::run_http_reader;
 use log_monitor::reader::journald_reader::run_journald_reader;
-use log_monitor::reader::socket_reader::SocketReader;
+use log_monitor::reader::socket_reader::{run_socket_reader, SocketReader};
 use log_monitor::reader::stdin_reader::run_stdin_reader;
+use log_monitor::reader::SourceAvailabilityTracker;
 
 const CONFIG_GUIDE_MD: &str = include_str!("../CONFIG_GUIDE.md");
 const SAMPLE_EXAMPLE_TOML: &str = include_str!("../examples/config.example.toml");
@@ -249,17 +250,8 @@ fn main() -> ExitCode {
             let mut socket_readers = HashMap::new();
             for source in &cfg.sources {
                 if let SourceConfig::Socket(socket) = source {
-                    match SocketReader::bind(socket) {
-                        Ok(reader) => {
-                            socket_readers.insert(socket.name.clone(), reader);
-                        }
-                        Err(err) => {
-                            eprintln!(
-                                "[logmon] failed to bind socket source '{}' at {}: {err}",
-                                socket.name, socket.listen
-                            );
-                            return ExitCode::FAILURE;
-                        }
+                    if let Ok(reader) = SocketReader::bind(socket) {
+                        socket_readers.insert(socket.name.clone(), reader);
                     }
                 }
             }
@@ -306,23 +298,13 @@ fn main() -> ExitCode {
                             }
                         }
                         SourceConfig::Socket(socket) => {
-                            let reader = socket_reader.expect("socket source was bound at startup");
-                            if let Err(err) = reader.run(ingest, &stop) {
-                                eprintln!(
-                                    "[logmon] socket source '{}' stopped with error: {err}",
-                                    socket.name
-                                );
-                            }
+                            let _ = run_socket_reader(socket, socket_reader, ingest, &stop);
                         }
                         SourceConfig::Docker(docker) => {
-                            if let Err(err) = run_docker_reader(docker, ingest, stop) {
-                                eprintln!("[logmon] docker source '{name}' stopped with error: {err}");
-                            }
+                            let _ = run_docker_reader(docker, ingest, stop);
                         }
                         SourceConfig::Http(http) => {
-                            if let Err(err) = run_http_reader(http, ingest, stop) {
-                                eprintln!("[logmon] http source '{name}' stopped with error: {err}");
-                            }
+                            let _ = run_http_reader(http, ingest, stop);
                         }
                         SourceConfig::Exec {
                             name,
@@ -336,32 +318,42 @@ fn main() -> ExitCode {
                         } => {
                             let opts = ExecOptions {
                                 source_name: name.clone(),
-                                command,
+                                command: command.clone(),
                                 args,
                                 cwd,
                                 use_pty,
                                 passthrough,
                             };
+                            let mut availability = SourceAvailabilityTracker::new(
+                                Arc::<str>::from(name.as_str()),
+                                ingest.clone(),
+                            );
                             loop {
                                 match run_exec_reader(&opts, ingest.clone(), Arc::clone(&stop)) {
                                     Ok(code) => {
                                         if stop.load(Ordering::Relaxed) || !restart_on_exit {
                                             break;
                                         }
-                                        eprintln!(
-                                            "[logmon] exec source '{name}' exited ({code}), restarting in {restart_delay_ms}ms"
-                                        );
+                                        availability.mark_unavailable(&format!(
+                                            "command '{}' exited with code {code}; restarting",
+                                            opts.command
+                                        ));
                                     }
                                     Err(err) => {
-                                        eprintln!(
-                                            "[logmon] exec source '{name}' failed: {err}"
-                                        );
                                         if stop.load(Ordering::Relaxed) || !restart_on_exit {
                                             break;
                                         }
+                                        availability.mark_unavailable(&format!(
+                                            "failed to start command '{}': {err}",
+                                            opts.command
+                                        ));
                                     }
                                 }
-                                thread::sleep(Duration::from_millis(restart_delay_ms.max(100)));
+                                let deadline = Instant::now()
+                                    + Duration::from_millis(restart_delay_ms.max(100));
+                                while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                                    thread::sleep(Duration::from_millis(50));
+                                }
                             }
                         }
                     })

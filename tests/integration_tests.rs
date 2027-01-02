@@ -834,3 +834,214 @@ fn cli_help_and_config_guide_embed_valid_docs_and_samples() {
             .unwrap_or_else(|err| panic!("embedded sample '{sample}' failed validation: {err}"));
     }
 }
+
+#[test]
+fn file_reader_missing_file_and_parent_dir_triggers_silence_and_recovers() {
+    let dir = tempdir().unwrap();
+    let missing_dir = dir.path().join("not_created_yet");
+    let watched = missing_dir.join("app.log");
+    let alerts = dir.path().join("alerts.log");
+
+    let toml = format!(
+        r#"
+[general]
+watchdog_tick_ms = 100
+
+[destinations.alerts]
+type = "file"
+path = "{alerts}"
+flush_interval_ms = 50
+template = "{{alert_kind}} {{rule}} {{clean}}"
+
+[[rules]]
+name = "file_heartbeat"
+sources = ["missing_app"]
+streams = ["file"]
+pattern = "HEARTBEAT_OK"
+silence_timeout_secs = 1
+silence_notify_recovered = true
+destinations = ["alerts"]
+"#,
+        alerts = alerts.display()
+    );
+
+    let cfg = MonitorConfig::from_toml_str(&toml).unwrap();
+    let pipeline = Pipeline::start(&cfg).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let watched_clone = watched.clone();
+    let ingest = pipeline.ingest_sender();
+
+    let reader_thread = thread::spawn(move || {
+        run_file_reader(
+            "missing_app".to_string(),
+            watched_clone,
+            false,
+            ingest,
+            stop_clone,
+        )
+        .unwrap();
+    });
+
+    // Wait long enough for silence_timeout to fire while both parent dir and file are absent.
+    thread::sleep(Duration::from_millis(1350));
+    assert!(
+        !missing_dir.exists(),
+        "file reader must not create missing parent directory"
+    );
+
+    let during_silence = fs::read_to_string(&alerts).unwrap_or_default();
+    assert!(
+        during_silence.contains("silence_timeout file_heartbeat"),
+        "expected silence_timeout alert while file is missing, got: {during_silence}"
+    );
+
+    // Create the parent directory and file later; reader should attach and recover.
+    fs::create_dir_all(&missing_dir).unwrap();
+    fs::write(&watched, "HEARTBEAT_OK\n").unwrap();
+    thread::sleep(Duration::from_millis(600));
+
+    stop.store(true, Ordering::Relaxed);
+    reader_thread.join().unwrap();
+    pipeline.shutdown();
+
+    let after_recovery = fs::read_to_string(&alerts).unwrap();
+    assert!(
+        after_recovery.contains("log file_heartbeat HEARTBEAT_OK"),
+        "expected log line after file appeared, got: {after_recovery}"
+    );
+    assert!(
+        after_recovery.contains("silence_recovered file_heartbeat"),
+        "expected silence_recovered alert after file appeared, got: {after_recovery}"
+    );
+}
+
+#[test]
+fn source_unavailable_alerts_fire_periodically_for_file_http_and_tcp_socket() {
+    use log_monitor::config::{HttpSourceConfig, SocketSourceConfig};
+    use log_monitor::reader::http_reader::run_http_reader;
+    use log_monitor::reader::socket_reader::run_socket_reader;
+
+    let dir = tempdir().unwrap();
+    let missing_file = dir.path().join("absent_dir/app.log");
+    let sys_alerts = dir.path().join("sys-alerts.log");
+
+    // Reserve a closed port for HTTP healthcheck and a free port for TCP socket listener.
+    let dead_http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_http_addr = dead_http_listener.local_addr().unwrap();
+    drop(dead_http_listener);
+
+    let free_tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_addr = free_tcp_listener.local_addr().unwrap();
+    drop(free_tcp_listener);
+
+    let toml = format!(
+        r#"
+[general]
+source_alert_interval_ms = 200
+source_alert_destinations = ["sys_alerts"]
+
+[destinations.sys_alerts]
+type = "file"
+path = "{sys_alerts}"
+flush_interval_ms = 50
+template = "{{alert_kind}}|{{source}}|{{clean}}"
+
+[[rules]]
+name = "noop"
+match_all = true
+destinations = []
+"#,
+        sys_alerts = sys_alerts.display()
+    );
+
+    let cfg = MonitorConfig::from_toml_str(&toml).unwrap();
+    let pipeline = Pipeline::start(&cfg).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let file_thread = {
+        let ingest = pipeline.ingest_sender();
+        let stop = Arc::clone(&stop);
+        let path = missing_file.clone();
+        thread::spawn(move || {
+            run_file_reader("missing_file_src".to_string(), path, false, ingest, stop).unwrap();
+        })
+    };
+
+    let http_cfg: HttpSourceConfig = toml::from_str(&format!(
+        r#"
+name = "dead_http_src"
+url = "http://{dead_http_addr}/health"
+interval_ms = 100
+timeout_ms = 500
+"#
+    ))
+    .unwrap();
+    let http_thread = {
+        let ingest = pipeline.ingest_sender();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            run_http_reader(http_cfg, ingest, stop).unwrap();
+        })
+    };
+
+    let socket_cfg: SocketSourceConfig = toml::from_str(&format!(
+        r#"
+name = "idle_tcp_src"
+listen = "{tcp_addr}"
+protocol = "tcp"
+"#
+    ))
+    .unwrap();
+    let socket_thread = {
+        let ingest = pipeline.ingest_sender();
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || {
+            run_socket_reader(socket_cfg, None, ingest, &stop).unwrap();
+        })
+    };
+
+    // Wait enough for >= 2 periodic alerts from each unavailable source.
+    thread::sleep(Duration::from_millis(650));
+
+    stop.store(true, Ordering::Relaxed);
+    file_thread.join().unwrap();
+    http_thread.join().unwrap();
+    socket_thread.join().unwrap();
+    pipeline.shutdown();
+
+    let content = fs::read_to_string(&sys_alerts).unwrap_or_default();
+    let file_alerts = content
+        .lines()
+        .filter(|line| {
+            line.starts_with("source_unavailable|missing_file_src|")
+                && line.contains("does not exist")
+        })
+        .count();
+    let http_alerts = content
+        .lines()
+        .filter(|line| {
+            line.starts_with("source_unavailable|dead_http_src|") && line.contains("HTTP GET")
+        })
+        .count();
+    let tcp_alerts = content
+        .lines()
+        .filter(|line| {
+            line.starts_with("source_unavailable|idle_tcp_src|")
+                && line.contains("no active TCP clients connected")
+        })
+        .count();
+
+    assert!(
+        file_alerts >= 2,
+        "expected >=2 periodic file source_unavailable alerts, got {file_alerts}:\n{content}"
+    );
+    assert!(
+        http_alerts >= 2,
+        "expected >=2 periodic http source_unavailable alerts, got {http_alerts}:\n{content}"
+    );
+    assert!(
+        tcp_alerts >= 2,
+        "expected >=2 periodic tcp socket source_unavailable alerts, got {tcp_alerts}:\n{content}"
+    );
+}

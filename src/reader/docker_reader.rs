@@ -17,7 +17,7 @@ use tokio::time::{sleep, timeout};
 
 use crate::config::DockerSourceConfig;
 use crate::event::{DockerContainer, StreamKind};
-use crate::reader::IngestSender;
+use crate::reader::{IngestSender, SourceAvailabilityTracker};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -86,7 +86,7 @@ async fn watch_containers(config: DockerSourceConfig, ingest: IngestSender) {
     }
     let options = options.build();
     let mut sessions: HashMap<String, Session> = HashMap::new();
-    let mut last_discovery_error = None;
+    let mut availability = SourceAvailabilityTracker::new(Arc::clone(&source), ingest.clone());
     let mut docker = None;
 
     loop {
@@ -103,8 +103,8 @@ async fn watch_containers(config: DockerSourceConfig, ingest: IngestSender) {
 
         match result {
             Ok(listed) => {
-                last_discovery_error = None;
                 let mut selected = HashMap::new();
+                let mut running_count = 0usize;
                 for entry in listed {
                     if let Some(container) = selected_container(&config, &entry) {
                         let running = matches!(
@@ -114,6 +114,9 @@ async fn watch_containers(config: DockerSourceConfig, ingest: IngestSender) {
                                     | ContainerSummaryStateEnum::PAUSED
                             )
                         );
+                        if running {
+                            running_count += 1;
+                        }
                         selected.insert(container.id.clone(), (container, running));
                     }
                 }
@@ -129,12 +132,21 @@ async fn watch_containers(config: DockerSourceConfig, ingest: IngestSender) {
                     }
                 });
 
+                let mut stream_error: Option<String> = None;
                 for (id, (container, running)) in selected {
                     if !running && !sessions.contains_key(&id) {
                         continue;
                     }
+                    let container_name = container.name.clone();
                     let session = sessions.entry(id).or_default();
-                    session.reap(&source, &container.name).await;
+                    session.reap().await;
+                    if stream_error.is_none() {
+                        if let Some(err) = &session.last_error {
+                            stream_error = Some(format!(
+                                "container '{container_name}' log stream error: {err}"
+                            ));
+                        }
+                    }
                     if let Some(follower) = &session.follower {
                         follower.container.send_if_modified(|current| {
                             if current.name == container.name {
@@ -153,14 +165,29 @@ async fn watch_containers(config: DockerSourceConfig, ingest: IngestSender) {
                         );
                     }
                 }
+
+                if running_count == 0 {
+                    let reason = if !config.containers.is_empty() {
+                        format!(
+                            "no matching running containers (configured: {})",
+                            config.containers.join(", ")
+                        )
+                    } else if let Some(label) = &config.label {
+                        format!("no running containers matching label '{label}'")
+                    } else {
+                        "no running containers found".to_string()
+                    };
+                    availability.mark_unavailable(&reason);
+                } else if let Some(err) = stream_error {
+                    availability.mark_unavailable(&err);
+                } else {
+                    availability.mark_available();
+                }
             }
             Err(error) => {
-                if last_discovery_error.as_ref() != Some(&error) {
-                    eprintln!(
-                        "[logmon] docker source '{source}' could not list containers: {error}"
-                    );
-                    last_discovery_error = Some(error);
-                }
+                availability.mark_unavailable(&format!(
+                    "failed to query docker daemon: {error}"
+                ));
                 docker = None;
             }
         }
@@ -187,7 +214,7 @@ fn selected_container(
 }
 
 impl Session {
-    async fn reap(&mut self, source: &str, name: &str) {
+    async fn reap(&mut self) {
         if self
             .follower
             .as_ref()
@@ -199,16 +226,10 @@ impl Session {
         match follower.handle.await {
             Ok((logs, result)) => {
                 self.logs = logs;
-                let error = result.err().map(|error| error.to_string());
-                if error != self.last_error {
-                    if let Some(error) = &error {
-                        eprintln!("[logmon] docker source '{source}', container '{name}': {error}");
-                    }
-                    self.last_error = error;
-                }
+                self.last_error = result.err().map(|error| error.to_string());
             }
             Err(error) => {
-                eprintln!("[logmon] docker source '{source}', container '{name}': {error}")
+                self.last_error = Some(error.to_string());
             }
         }
     }

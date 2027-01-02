@@ -40,6 +40,7 @@ pub enum AlertKind {
     SilenceTimeout,
     SilenceRecovered,
     QueueDropped,
+    SourceUnavailable,
 }
 
 impl AlertKind {
@@ -48,6 +49,7 @@ impl AlertKind {
             AlertKind::SilenceTimeout => "silence_timeout",
             AlertKind::SilenceRecovered => "silence_recovered",
             AlertKind::QueueDropped => "queue_dropped",
+            AlertKind::SourceUnavailable => "source_unavailable",
         }
     }
 }

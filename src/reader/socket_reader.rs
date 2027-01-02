@@ -1,13 +1,13 @@
 use std::io::{self, Read};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, ScopedJoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{SocketProtocol, SocketSourceConfig};
 use crate::event::StreamKind;
-use crate::reader::IngestSender;
+use crate::reader::{IngestSender, SourceAvailabilityTracker};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -19,6 +19,7 @@ enum Listener {
 pub struct SocketReader {
     listener: Listener,
     source: Arc<str>,
+    listen_addr: SocketAddr,
     max_connections: usize,
     max_line_bytes: usize,
 }
@@ -40,37 +41,129 @@ impl SocketReader {
         Ok(Self {
             listener,
             source: Arc::from(config.name.as_str()),
+            listen_addr: config.listen,
             max_connections: config.max_connections.get(),
             max_line_bytes: config.max_line_bytes.get(),
         })
     }
 
     pub fn run(self, ingest: IngestSender, stop: &AtomicBool) -> io::Result<()> {
+        let mut availability =
+            SourceAvailabilityTracker::new(Arc::clone(&self.source), ingest.clone());
         match self.listener {
             Listener::Tcp(listener) => run_tcp(
                 listener,
                 &self.source,
+                self.listen_addr,
                 &ingest,
                 stop,
                 self.max_connections,
                 self.max_line_bytes,
+                &mut availability,
             ),
             Listener::Udp(listener) => {
+                availability.mark_available();
                 run_udp(listener, &self.source, &ingest, stop, self.max_line_bytes)
             }
         }
     }
 }
 
+/// Resilient socket reader loop: retries bind/listener errors silently and emits periodic
+/// `source_unavailable` alerts until `stop` is signalled.
+pub fn run_socket_reader(
+    config: SocketSourceConfig,
+    prebound: Option<SocketReader>,
+    ingest: IngestSender,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let source: Arc<str> = Arc::from(config.name.as_str());
+    let mut availability = SourceAvailabilityTracker::new(Arc::clone(&source), ingest.clone());
+    let mut pending = prebound;
+
+    while !stop.load(Ordering::Relaxed) {
+        let reader = match pending.take() {
+            Some(reader) => reader,
+            None => match SocketReader::bind(&config) {
+                Ok(reader) => reader,
+                Err(err) => {
+                    let proto = match config.protocol {
+                        SocketProtocol::Tcp => "TCP",
+                        SocketProtocol::Udp => "UDP",
+                    };
+                    availability.mark_unavailable(&format!(
+                        "failed to bind {proto} socket at {}: {err}",
+                        config.listen
+                    ));
+                    sleep_interruptible(Duration::from_secs(1), stop);
+                    continue;
+                }
+            },
+        };
+
+        let run_result = match reader.listener {
+            Listener::Tcp(listener) => run_tcp(
+                listener,
+                &reader.source,
+                reader.listen_addr,
+                &ingest,
+                stop,
+                reader.max_connections,
+                reader.max_line_bytes,
+                &mut availability,
+            ),
+            Listener::Udp(listener) => {
+                availability.mark_available();
+                run_udp(
+                    listener,
+                    &reader.source,
+                    &ingest,
+                    stop,
+                    reader.max_line_bytes,
+                )
+            }
+        };
+
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(err) = run_result {
+            availability.mark_unavailable(&format!(
+                "socket listener error on {}: {err}",
+                config.listen
+            ));
+            sleep_interruptible(Duration::from_secs(1), stop);
+        }
+    }
+
+    Ok(())
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_tcp(
     listener: TcpListener,
     source: &Arc<str>,
+    listen_addr: SocketAddr,
     ingest: &IngestSender,
     stop: &AtomicBool,
     max_connections: usize,
     max_line_bytes: usize,
+    availability: &mut SourceAvailabilityTracker,
 ) -> io::Result<()> {
     let stop_clients = AtomicBool::new(false);
+    let mut no_clients_since: Option<Instant> = Some(Instant::now());
     thread::scope(|scope| {
         let mut clients: Vec<ScopedJoinHandle<'_, ()>> = Vec::new();
         let result = loop {
@@ -85,17 +178,27 @@ fn run_tcp(
                     index += 1;
                 }
             }
+            if clients.is_empty() {
+                let since = *no_clients_since.get_or_insert_with(Instant::now);
+                availability.mark_unavailable_after_grace(
+                    since,
+                    &format!("no active TCP clients connected on {listen_addr}"),
+                );
+            } else {
+                no_clients_since = None;
+                availability.mark_available();
+            }
             if clients.len() >= max_connections {
                 thread::sleep(POLL_INTERVAL);
                 continue;
             }
             match listener.accept() {
-                Ok((mut stream, peer)) => {
+                Ok((mut stream, _peer)) => {
                     let stop_client = &stop_clients;
                     match thread::Builder::new()
                         .name(format!("logmon-socket-{source}"))
                         .spawn_scoped(scope, move || {
-                            let result = stream
+                            let _ = stream
                                 .set_nonblocking(false)
                                 .and_then(|()| stream.set_read_timeout(Some(POLL_INTERVAL)))
                                 .and_then(|()| {
@@ -107,11 +210,12 @@ fn run_tcp(
                                         max_line_bytes,
                                     )
                                 });
-                            if let Err(err) = result {
-                                eprintln!("[logmon] socket source '{source}' client {peer}: {err}");
-                            }
                         }) {
-                        Ok(client) => clients.push(client),
+                        Ok(client) => {
+                            no_clients_since = None;
+                            availability.mark_available();
+                            clients.push(client);
+                        }
                         Err(err) => break Err(err),
                     }
                 }
@@ -238,7 +342,20 @@ mod tests {
         let ingest = IngestSender::new(tx, Arc::new(AtomicU64::new(0)), false);
 
         thread::scope(|scope| {
-            let server = scope.spawn(|| run_tcp(listener, &source, &ingest, &stop, 2, 64));
+            let server = scope.spawn(|| {
+                let mut availability =
+                    SourceAvailabilityTracker::new(Arc::clone(&source), ingest.clone());
+                run_tcp(
+                    listener,
+                    &source,
+                    address,
+                    &ingest,
+                    &stop,
+                    2,
+                    64,
+                    &mut availability,
+                )
+            });
             // Stop the server before asserting so a failed check cannot hang the test.
             let records = (|| -> io::Result<_> {
                 let mut first = TcpStream::connect(address)?;

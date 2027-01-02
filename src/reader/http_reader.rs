@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::config::{HttpEmitMode, HttpSourceConfig};
 use crate::event::StreamKind;
-use crate::reader::IngestSender;
+use crate::reader::{IngestSender, SourceAvailabilityTracker};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpProbeResult {
@@ -41,9 +41,31 @@ pub fn run_http_reader(
     let timeout = config.effective_timeout();
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
     let mut last_healthy: Option<bool> = None;
+    let mut availability = SourceAvailabilityTracker::new(Arc::clone(&source), ingest.clone());
 
     while !stop.load(Ordering::Relaxed) {
         let result = probe_once(&agent, &config);
+        if result.healthy {
+            availability.mark_available();
+        } else {
+            let reason = if result.status == 0 {
+                format!(
+                    "HTTP {} {} failed: {}",
+                    config.method.as_str(),
+                    config.url.trim(),
+                    result.error
+                )
+            } else {
+                format!(
+                    "HTTP {} {} returned status {}: {}",
+                    config.method.as_str(),
+                    config.url.trim(),
+                    result.status,
+                    result.error
+                )
+            };
+            availability.mark_unavailable(&reason);
+        }
         if should_emit(config.emit_mode, result.healthy, &mut last_healthy) {
             let line = format_probe_json(&config, &result);
             ingest.push_line(&source, StreamKind::Http, line);
