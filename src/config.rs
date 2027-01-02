@@ -380,6 +380,29 @@ impl Default for SpamGuardConfig {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct TelegramRateLimitConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_telegram_global_per_sec")]
+    pub global_per_sec: u32,
+    #[serde(default = "default_telegram_per_chat_per_sec")]
+    pub per_chat_per_sec: u32,
+    #[serde(default = "default_telegram_per_group_per_min")]
+    pub per_group_per_min: u32,
+}
+
+impl Default for TelegramRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            global_per_sec: default_telegram_global_per_sec(),
+            per_chat_per_sec: default_telegram_per_chat_per_sec(),
+            per_group_per_min: default_telegram_per_group_per_min(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct TelegramDestinationConfig {
     #[serde(default)]
     pub bot_token_env: Option<String>,
@@ -402,6 +425,8 @@ pub struct TelegramDestinationConfig {
     pub max_retries: u32,
     #[serde(default)]
     pub spam_guard: SpamGuardConfig,
+    #[serde(default)]
+    pub rate_limit: TelegramRateLimitConfig,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -683,6 +708,15 @@ impl MonitorConfig {
                             "telegram destination '{dest_name}' requires non-empty chat_id"
                         )));
                     }
+                    if tg.rate_limit.enabled
+                        && (tg.rate_limit.global_per_sec == 0
+                            || tg.rate_limit.per_chat_per_sec == 0
+                            || tg.rate_limit.per_group_per_min == 0)
+                    {
+                        return Err(ConfigError::Validation(format!(
+                            "telegram destination '{dest_name}' rate_limit values must be > 0 when enabled"
+                        )));
+                    }
                 }
                 DestinationConfig::Webhook(wh) => {
                     if wh.url.is_none() && wh.url_env.is_none() && wh.url_file.is_none() {
@@ -878,6 +912,15 @@ fn default_telegram_api_base() -> String {
 }
 fn default_telegram_parse_mode() -> Option<String> {
     Some("HTML".to_string())
+}
+fn default_telegram_global_per_sec() -> u32 {
+    30
+}
+fn default_telegram_per_chat_per_sec() -> u32 {
+    1
+}
+fn default_telegram_per_group_per_min() -> u32 {
+    20
 }
 fn default_http_timeout_secs() -> u64 {
     10

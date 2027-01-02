@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::config::TelegramDestinationConfig;
+use crate::config::{TelegramDestinationConfig, TelegramRateLimitConfig};
 use crate::destination::spam_guard::{event_dedupe_key, SpamDecision, SpamGuard};
+use crate::destination::telegram_rate_limiter::TelegramRateLimiter;
 use crate::destination::{resolve_secret, scrub_secret_in_text, LogDestination};
 use crate::event::{DestinationEnvelope, EventKind};
 use crate::json_extract::FieldSchema;
@@ -28,6 +29,8 @@ pub struct TelegramDestination {
     max_retries: u32,
     agent: ureq::Agent,
     spam_guard: SpamGuard,
+    rate_limit: TelegramRateLimitConfig,
+    rate_limiter: Arc<TelegramRateLimiter>,
 }
 
 impl TelegramDestination {
@@ -35,6 +38,7 @@ impl TelegramDestination {
         name: String,
         config: &TelegramDestinationConfig,
         schema: Arc<FieldSchema>,
+        rate_limiter: Arc<TelegramRateLimiter>,
     ) -> Self {
         let template = config
             .template
@@ -57,6 +61,8 @@ impl TelegramDestination {
             max_retries: config.max_retries,
             agent,
             spam_guard: SpamGuard::new(&config.spam_guard),
+            rate_limit: config.rate_limit.clone(),
+            rate_limiter,
         }
     }
 
@@ -130,6 +136,8 @@ impl TelegramDestination {
         }
 
         for attempt in 0..=self.max_retries {
+            self.rate_limiter
+                .acquire(&token, &self.chat_id, &self.rate_limit);
             match self.agent.post(&url).send_json(payload.clone()) {
                 Ok(_) => return,
                 Err(ureq::Error::Status(429, resp)) => {
@@ -138,9 +146,13 @@ impl TelegramDestination {
                         .ok()
                         .and_then(|v| v["parameters"]["retry_after"].as_u64())
                         .unwrap_or(2)
-                        .min(30);
+                        .clamp(1, 60);
+                    let wait = Duration::from_secs(retry_after);
+                    self.rate_limiter.record_retry_after(&token, wait);
                     if attempt < self.max_retries {
-                        thread::sleep(Duration::from_secs(retry_after));
+                        if !self.rate_limit.enabled {
+                            thread::sleep(wait);
+                        }
                         continue;
                     }
                     eprintln!(

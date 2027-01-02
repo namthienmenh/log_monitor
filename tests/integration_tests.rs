@@ -1045,3 +1045,119 @@ protocol = "tcp"
         "expected >=2 periodic tcp socket source_unavailable alerts, got {tcp_alerts}:\n{content}"
     );
 }
+
+#[test]
+fn telegram_rate_limit_validates_zero_values() {
+    let invalid = r#"
+[destinations.tg]
+type = "telegram"
+bot_token = "tok"
+chat_id = "-1001"
+[destinations.tg.rate_limit]
+enabled = true
+per_group_per_min = 0
+"#;
+    let err = MonitorConfig::from_toml_str(invalid).unwrap_err();
+    assert!(err.to_string().contains("rate_limit"));
+}
+
+#[test]
+fn telegram_rate_limit_paces_shared_bot_and_respects_429_retry_after() {
+    // Mock server that returns HTTP 429 (retry_after = 1) on the 1st request, then 200 OK
+    // for the next 2 requests, recording arrival timestamps.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let timestamps: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+    let ts_clone = Arc::clone(&timestamps);
+    let srv = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut count = 0usize;
+        while Instant::now() < deadline && count < 3 {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 8 * 1024];
+                    let _ = stream.read(&mut buf);
+                    ts_clone.lock().unwrap().push(Instant::now());
+                    count += 1;
+                    let response = if count == 1 {
+                        let body = r#"{"ok":false,"error_code":429,"parameters":{"retry_after":1}}"#;
+                        format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        let body = r#"{"ok":true}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let toml = format!(
+        r#"
+[destinations.tg_a]
+type = "telegram"
+bot_token = "shared_bot_token"
+chat_id = "-100999"
+api_base_url = "http://{addr}"
+timeout_secs = 2
+max_retries = 2
+[destinations.tg_a.spam_guard]
+cooldown_secs = 0
+
+[destinations.tg_b]
+type = "telegram"
+bot_token = "shared_bot_token"
+chat_id = "-100999"
+api_base_url = "http://{addr}"
+timeout_secs = 2
+max_retries = 2
+[destinations.tg_b.spam_guard]
+cooldown_secs = 0
+
+[[rules]]
+name = "fanout"
+match_all = true
+destinations = ["tg_a", "tg_b"]
+"#
+    );
+
+    let cfg = MonitorConfig::from_toml_str(&toml).unwrap();
+    let pipeline = Pipeline::start(&cfg).unwrap();
+    let ingest = pipeline.ingest_sender();
+    let src = Arc::<str>::from("app");
+
+    ingest.push_line(&src, StreamKind::Stdout, "alert event".to_string());
+    pipeline.shutdown();
+    srv.join().unwrap();
+
+    let times = timestamps.lock().unwrap();
+    assert_eq!(times.len(), 3, "expected 1st 429 + retry + sibling send");
+    // 2nd request must be at least ~1s after 1st (429 retry_after = 1s & per_chat_per_sec = 1).
+    assert!(
+        times[1].duration_since(times[0]) >= Duration::from_millis(900),
+        "expected >=900ms after 429 retry_after, got {:?}",
+        times[1].duration_since(times[0])
+    );
+    // 3rd request (shared same bot_token + chat_id) must be spaced >= ~1s after 2nd.
+    assert!(
+        times[2].duration_since(times[1]) >= Duration::from_millis(900),
+        "expected >=900ms between shared-chat sends, got {:?}",
+        times[2].duration_since(times[1])
+    );
+}

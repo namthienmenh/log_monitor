@@ -11,6 +11,7 @@ use thiserror::Error;
 use crate::config::{ConfigError, DestinationConfig, MonitorConfig};
 use crate::destination::file_rotator::FileDestination;
 use crate::destination::telegram::TelegramDestination;
+use crate::destination::telegram_rate_limiter::TelegramRateLimiter;
 use crate::destination::webhook::WebhookDestination;
 use crate::destination::{spawn_destination_worker, DestinationHandle, LogDestination};
 use crate::event::{AlertKind, DestinationEnvelope, LogEvent};
@@ -87,6 +88,7 @@ impl Pipeline {
         let schema = Arc::new(FieldSchema::build(
             template_fields.iter().map(String::as_str),
         ));
+        let telegram_rate_limiter = Arc::new(TelegramRateLimiter::new());
         let mut dest_handles = Vec::with_capacity(config.destinations.len());
         let mut dest_threads = Vec::with_capacity(config.destinations.len());
 
@@ -108,6 +110,7 @@ impl Pipeline {
                         dest_name.clone(),
                         tg_cfg,
                         Arc::clone(&schema),
+                        Arc::clone(&telegram_rate_limiter),
                     )),
                     Duration::from_millis(500),
                 ),

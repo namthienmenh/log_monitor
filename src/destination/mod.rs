@@ -1,6 +1,7 @@
 pub mod file_rotator;
 pub mod spam_guard;
 pub mod telegram;
+pub mod telegram_rate_limiter;
 pub mod webhook;
 
 use std::fs;

@@ -77,6 +77,12 @@ template = "<b>[{level}]</b> {component|app} ({source})\n{message}"
 cooldown_secs = 10
 burst_window_secs = 60
 burst_threshold = 5
+# Optional Telegram Bot API rate limit overrides (enabled by default):
+# [destinations.telegram_ops.rate_limit]
+# enabled = true
+# global_per_sec = 30       # per bot_token across all chats
+# per_chat_per_sec = 1      # per (bot_token, chat_id)
+# per_group_per_min = 20    # per (bot_token, group/channel chat_id)
 
 [destinations.slack_alerts]
 type = "webhook"

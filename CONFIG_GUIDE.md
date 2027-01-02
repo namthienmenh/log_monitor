@@ -182,6 +182,7 @@ Requires at least one of `bot_token_env`, `bot_token_file`, or `bot_token`, plus
 | `timeout_secs` | integer | `10` | HTTP request timeout. |
 | `max_retries` | integer | `3` | Retry count on 429/5xx/transport errors. |
 | `spam_guard` | sub-table | defaults below | Deduplication & burst suppression. |
+| `rate_limit` | sub-table | defaults below | Shared Telegram Bot API rate limiter (keyed by `bot_token` and `(bot_token, chat_id)`). |
 
 ### 3.3 `type = "webhook"`
 
@@ -210,6 +211,17 @@ Synthetic watchdog alerts (`silence_timeout`, `silence_recovered`) automatically
 | `burst_window_secs` | integer | `30` |
 | `burst_threshold` | integer | `5` |
 | `max_dedupe_keys` | integer | `2048` |
+
+### 3.5 `rate_limit` Sub-Table (Telegram Only)
+
+Enforces Telegram Bot API rate limits across all Telegram destinations in the pipeline sharing the same `bot_token` or `(bot_token, chat_id)`, and coordinates HTTP `429` `retry_after` pauses across all destinations sharing that `bot_token`.
+
+| Key | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Set to `false` to disable client-side pacing (e.g. local mock server). |
+| `global_per_sec` | integer (`> 0`) | `30` | Max messages per second per `bot_token` across all chats. |
+| `per_chat_per_sec` | integer (`> 0`) | `1` | Max messages per second per `(bot_token, chat_id)`. |
+| `per_group_per_min` | integer (`> 0`) | `20` | Max messages per minute per `(bot_token, chat_id)` for groups, supergroups, and channels (`chat_id` starting with `-` or `@`). |
 
 ---
 
